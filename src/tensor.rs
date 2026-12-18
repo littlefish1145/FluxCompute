@@ -792,7 +792,10 @@ impl TensorDesc {
                 }
             }
             let metadata = if params.len() <= 32 {
-                format!("var<push_constant> layout_data:array<u32,{}>;", params.len())
+                format!(
+                    "var<push_constant> layout_data:array<u32,{}>;",
+                    params.len()
+                )
             } else {
                 "@group(0) @binding(2) var<storage,read> layout_data:array<u32>;".into()
             };
@@ -866,6 +869,18 @@ impl TensorDesc {
 
     /// Strided batched contraction, with the batch index mapped to workgroup Z.
     pub fn bmm_f32(&self, other: &Self) -> Result<Self> {
+        let (out, command) = self.contract_batch(other, None)?;
+        if let Some(command) = command {
+            command.submit()?;
+        }
+        Ok(out)
+    }
+
+    fn contract_batch(
+        &self,
+        other: &Self,
+        epilogue: Option<(&Self, f32, f32)>,
+    ) -> Result<(Self, Option<crate::Dispatch>)> {
         let gpu = self.device();
         gpu.same(other.device(), "right batch")?;
         let ([batch, m, k], [batch_b, k_b, n]) = (self.shape.as_slice(), other.shape.as_slice())
@@ -887,12 +902,30 @@ impl TensorDesc {
             MemoryFormat::Contiguous,
         )?;
         if len == 0 {
-            return Ok(output);
+            return Ok((output, None));
         }
         if k == 0 {
             output.fill_f32(0.0)?;
-            return Ok(output);
+            return Ok((output, None));
         }
+        let mut tail = [0u32; 5];
+        let bias = if let Some((bias, alpha, beta)) = epilogue {
+            tail = [
+                alpha.to_bits(),
+                beta.to_bits(),
+                gpu_index(bias.storage_offset)?,
+                gpu_index(bias.strides[0])?,
+                gpu_index(bias.strides[1])?,
+            ];
+            Some(
+                bias.storage
+                    .0
+                    .reinterpret::<f32>(bias.storage.len_bytes() / 4)?,
+            )
+        } else {
+            None
+        };
+        let fused = u32::from(bias.is_some()) as f64;
         let a = self
             .storage
             .0
@@ -905,7 +938,8 @@ impl TensorDesc {
         let large = limits.max_compute_invocations_per_workgroup >= 256
             && limits.max_compute_workgroup_size_x >= 16
             && limits.max_compute_workgroup_size_y >= 16;
-        let transposed = other.strides == [k * n, 1, k]
+        let transposed = (batch == 1 || other.strides[0] == k * n)
+            && other.strides[1..] == [1, k]
             && other.storage_offset == 0
             && other.storage.len_bytes() / 4 == other.numel;
         if large
@@ -920,10 +954,17 @@ impl TensorDesc {
         {
             let kernel = gpu.gemm_kernel(
                 include_str!("../shaders/matmul_register.wgsl"),
-                &[("rhs_transposed", u32::from(transposed).into())],
+                &[
+                    ("epilogue", fused),
+                    ("rhs_transposed", u32::from(transposed).into()),
+                ],
             )?;
-            gpu.dispatch(&kernel)
-                .push_words(&[gpu_index(m)?, gpu_index(k)?, gpu_index(n)?])
+            let mut params = vec![gpu_index(m)?, gpu_index(k)?, gpu_index(n)?];
+            params.extend(tail);
+            let command = gpu
+                .dispatch(&kernel)
+                .bind_if_used(3, bias.as_ref().unwrap_or(&a))
+                .push_words(&params)
                 .bind(0, &a)
                 .bind(1, &b)
                 .bind(2, &out)
@@ -931,9 +972,8 @@ impl TensorDesc {
                     gpu_index(n.div_ceil(64))?,
                     gpu_index(m.div_ceil(64))?,
                     gpu_index(batch)?,
-                ])
-                .submit()?;
-            return Ok(output);
+                ]);
+            return Ok((output, Some(command)));
         }
         let tile: usize = if large { 16 } else { 8 };
         let mut params = vec![gpu_index(m)?, gpu_index(k)?, gpu_index(n)?];
@@ -943,12 +983,15 @@ impl TensorDesc {
                 params.push(if size == 1 { 0 } else { gpu_index(stride)? });
             }
         }
+        params.extend(tail);
         let kernel = gpu.kernel_with(
             include_str!("../shaders/matmul.wgsl"),
             "main",
-            &[("tile", tile as f64), ("strided", 1.0)],
+            &[("tile", tile as f64), ("strided", 1.0), ("epilogue", fused)],
         )?;
-        gpu.dispatch(&kernel)
+        let command = gpu
+            .dispatch(&kernel)
+            .bind_if_used(3, bias.as_ref().unwrap_or(&a))
             .push_words(&params)
             .bind(0, &a)
             .bind(1, &b)
@@ -957,9 +1000,8 @@ impl TensorDesc {
                 gpu_index(n.div_ceil(tile))?,
                 gpu_index(m.div_ceil(tile))?,
                 gpu_index(batch)?,
-            ])
-            .submit()?;
-        Ok(output)
+            ]);
+        Ok((output, Some(command)))
     }
 
     /// Matrix product of two FP32 rank-two tensors, materializing strided operands on device.
@@ -1014,6 +1056,24 @@ impl TensorDesc {
                 bias.binary_scalar_f32(beta, BinaryOp::Mul)
             };
         }
+        if left.shape[1] != 0
+            && rows != 0
+            && columns != 0
+            && self
+                .device()
+                .capabilities()
+                .limits
+                .max_storage_buffers_per_shader_stage
+                >= 4
+        {
+            let (out, command) = left
+                .batch_view()?
+                .contract_batch(&right.batch_view()?, Some((&bias, alpha, beta)))?;
+            if let Some(command) = command {
+                command.submit()?;
+            }
+            return out.view(shape);
+        }
         let mut result = left.mm_f32(right)?;
         if alpha != 1.0 {
             result = result.binary_scalar_f32(alpha, BinaryOp::Mul)?;
@@ -1024,12 +1084,36 @@ impl TensorDesc {
         result.binary_f32(&bias, BinaryOp::Add, beta)
     }
 
+    fn batch_view(&self) -> Result<Self> {
+        self.expand(vec![1, self.shape[0], self.shape[1]])
+    }
+
     fn matrix_product(&self, other: &Self, profile: bool) -> Result<(Self, Option<Profile>)> {
         let [rows, inner, columns] = self.matrix_dimensions(other)?;
-        let left = self.packed_f32()?;
-        let right = other.packed_f32()?;
         let gpu = self.device();
-        let (result, dispatch) = gpu.prepare_matmul(&left, &right, rows, inner, columns)?;
+        let (output, dispatch) = if self.is_packed() && other.is_packed() {
+            let (result, command) = gpu.prepare_matmul(
+                &self.packed_f32()?,
+                &other.packed_f32()?,
+                rows,
+                inner,
+                columns,
+            )?;
+            (
+                Self::with_format(
+                    StorageHandle::from_buffer(&result)?,
+                    vec![rows, columns],
+                    self.dtype,
+                    MemoryFormat::Contiguous,
+                )?,
+                command,
+            )
+        } else {
+            let (out, command) = self
+                .batch_view()?
+                .contract_batch(&other.batch_view()?, None)?;
+            (out.view(vec![rows, columns])?, command)
+        };
         let timing = if profile {
             let batch = gpu.batch();
             Some(match dispatch {
@@ -1042,12 +1126,6 @@ impl TensorDesc {
             }
             None
         };
-        let output = Self::with_format(
-            StorageHandle::from_buffer(&result)?,
-            vec![rows, columns],
-            self.dtype,
-            MemoryFormat::Contiguous,
-        )?;
         Ok((output, timing))
     }
 

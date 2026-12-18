@@ -1,0 +1,34 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU FP32 warmup=10 samples=30
+device op shape wall_p50_us wall_p95_us host_p50_us dispatches
+flux mm_T (8, 128) 328.1 429.0 144.7 2
+flux addmm_T (8, 128) 471.0 529.5 146.4 4
+cuda mm_T (8, 128) 20.1 26.8 12.6 None
+cuda addmm_T (8, 128) 32.0 38.2 23.8 None
+flux mm_T (64, 256) 367.9 426.9 139.5 2
+flux addmm_T (64, 256) 409.0 455.0 177.4 4
+cuda mm_T (64, 256) 35.6 45.1 21.5 None
+cuda addmm_T (64, 256) 46.6 78.6 32.6 None
+flux mm_T (128, 512) 429.2 483.3 142.0 2
+flux addmm_T (128, 512) 471.9 613.6 180.5 4
+cuda mm_T (128, 512) 49.2 63.3 20.8 None
+cuda addmm_T (128, 512) 67.3 85.7 42.1 None
+flux softmax (1024, 16) 70.1 102.0 24.3 1
+flux layer_norm (1024, 16) 76.2 106.7 30.9 1
+cuda softmax (1024, 16) 13.6 37.8 6.0 None
+cuda layer_norm (1024, 16) 24.3 28.4 10.4 None
+flux softmax (1024, 32) 83.2 119.6 34.9 1
+flux layer_norm (1024, 32) 85.6 108.6 41.0 1
+cuda softmax (1024, 32) 13.9 42.4 7.1 None
+cuda layer_norm (1024, 32) 24.1 31.9 10.4 None
+flux softmax (1024, 64) 76.8 104.7 29.7 1
+flux layer_norm (1024, 64) 86.7 129.6 40.2 1
+cuda softmax (1024, 64) 14.2 38.8 7.2 None
+cuda layer_norm (1024, 64) 25.3 46.5 11.4 None
+flux softmax (1024, 128) 78.2 103.0 26.5 1
+flux layer_norm (1024, 128) 89.4 113.6 39.5 1
+cuda softmax (1024, 128) 13.3 30.7 6.6 None
+cuda layer_norm (1024, 128) 24.1 27.4 11.1 None
+flux softmax (1024, 1024) 108.1 147.4 36.8 1
+flux layer_norm (1024, 1024) 119.6 149.2 42.9 1
+cuda softmax (1024, 1024) 22.0 35.9 7.3 None
+cuda layer_norm (1024, 1024) 36.2 41.8 11.7 None

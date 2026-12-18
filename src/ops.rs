@@ -331,10 +331,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
         } else {
             self.kernel_with(source, "main", &constants)?
         };
-        let params = [m as u32, k as u32, n as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut params = [0u32; 16];
+        params[..3].copy_from_slice(&[m as u32, k as u32, n as u32]);
+        let words = kernel.pipeline.push_bytes as usize / 4;
         let dispatch = self
             .dispatch(&kernel)
-            .push_words(&params[..if registers { 3 } else { 11 }])
+            .push_words(&params[..words])
+            .bind_if_used(3, a)
             .bind(0, a)
             .bind(1, b)
             .bind(2, &out)

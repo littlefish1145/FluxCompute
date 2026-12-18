@@ -31,3 +31,20 @@ class VulkanLinearTest(unittest.TestCase):
             torch.testing.assert_close(actual.cpu(), expected, rtol=2e-6, atol=1e-6)
         ignored = torch.full((3,), float("nan")).to("flux")
         torch.testing.assert_close(torch.addmm(ignored, a, b, beta=0).cpu(), left @ right)
+
+    def test_transposed_epilogue(self):
+        torch.random.default_generator.manual_seed(911)
+        for m, k, n in [(3, 11, 7), (65, 36, 68), (128, 64, 96)]:
+            x, w = torch.randn(m, k), torch.randn(n, k)
+            a, b = x.to("flux"), w.to("flux").T
+            for shape in [(), (n,), (m, 1), (m, n)]:
+                bias = torch.randn(shape)
+                device_bias = bias.to("flux")
+                start = torch_flux.memory_stats()["dispatches"]
+                out = torch.addmm(device_bias, a, b, alpha=-0.75, beta=0.25)
+                self.assertEqual(torch_flux.memory_stats()["dispatches"] - start, 1)
+                ref = torch.addmm(bias, x, w.T, alpha=-0.75, beta=0.25)
+                torch.testing.assert_close(out.cpu(), ref, atol=3e-5, rtol=3e-5)
+            ignored = torch.full((n,), float("nan")).to("flux")
+            torch.testing.assert_close(torch.addmm(ignored, a, b, beta=0).cpu(), x @ w.T,
+                                       atol=3e-5, rtol=3e-5)

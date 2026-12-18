@@ -1,4 +1,4 @@
-struct Dimensions { m: u32, k: u32, n: u32 }
+struct Dimensions { m: u32, k: u32, n: u32, alpha: f32, beta: f32, bias_base: u32, bias_row: u32, bias_col: u32 }
 var<push_constant> dims: Dimensions;
 @group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
@@ -11,6 +11,22 @@ const depth = 16u;
 const columns = block / 4u;
 var<workgroup> left_tile: array<f32, 1024>;
 var<workgroup> right_tile: array<f32, 1024>;
+
+
+override epilogue: u32 = 0u;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+fn finish(x: f32, r: u32, c: u32) -> f32 {
+    if epilogue == 0u { return x; }
+    let scaled = dims.alpha * x;
+    if dims.beta == 0.0 { return scaled; }
+    return scaled + dims.beta * bias[dims.bias_base + r*dims.bias_row + c*dims.bias_col];
+}
+
+fn finish4(x: vec4<f32>, r: u32, c: u32) -> vec4<f32> {
+    if epilogue == 0u { return x; }
+    return vec4<f32>(finish(x.x,r,c), finish(x.y,r,c+1u),
+                      finish(x.z,r,c+2u), finish(x.w,r,c+3u));
+}
 
 @compute @workgroup_size(16, 16)
 fn main(
@@ -74,9 +90,9 @@ fn main(
     }
 
     if col < b_stride {
-        if row < dims.m { output[out_start + row * b_stride + col] = accum0; }
-        if row + 16u < dims.m { output[out_start + (row + 16u) * b_stride + col] = accum1; }
-        if row + 32u < dims.m { output[out_start + (row + 32u) * b_stride + col] = accum2; }
-        if row + 48u < dims.m { output[out_start + (row + 48u) * b_stride + col] = accum3; }
+        if row < dims.m { output[out_start + row * b_stride + col] = finish4(accum0, row + 0u, col * 4u); }
+        if row + 16u < dims.m { output[out_start + (row + 16u) * b_stride + col] = finish4(accum1, row + 16u, col * 4u); }
+        if row + 32u < dims.m { output[out_start + (row + 32u) * b_stride + col] = finish4(accum2, row + 32u, col * 4u); }
+        if row + 48u < dims.m { output[out_start + (row + 48u) * b_stride + col] = finish4(accum3, row + 48u, col * 4u); }
     }
 }

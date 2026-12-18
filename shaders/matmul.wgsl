@@ -1,4 +1,4 @@
-struct Dimensions { m: u32, k: u32, n: u32, a_base: u32, a_batch: u32, a_row: u32, a_col_stride: u32, b_base: u32, b_batch: u32, b_row_stride: u32, b_col: u32 }
+struct Dimensions { m: u32, k: u32, n: u32, a_base: u32, a_batch: u32, a_row: u32, a_col_stride: u32, b_base: u32, b_batch: u32, b_row_stride: u32, b_col: u32, alpha: f32, beta: f32, bias_base: u32, bias_row: u32, bias_col: u32 }
 var<push_constant> dims: Dimensions;
 @group(0) @binding(0) var<storage, read> a: array<f32>;
 @group(0) @binding(1) var<storage, read> b: array<f32>;
@@ -7,6 +7,16 @@ override strided: u32 = 0u;
 override tile: u32;
 var<workgroup> left_tile: array<f32, 256>;
 var<workgroup> right_tile: array<f32, 256>;
+
+
+override epilogue: u32 = 0u;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+fn finish(x: f32, r: u32, c: u32) -> f32 {
+    if epilogue == 0u { return x; }
+    let scaled = dims.alpha * x;
+    if dims.beta == 0.0 { return scaled; }
+    return scaled + dims.beta * bias[dims.bias_base + r*dims.bias_row + c*dims.bias_col];
+}
 
 @compute @workgroup_size(tile, tile)
 fn main(
@@ -29,6 +39,6 @@ fn main(
         workgroupBarrier();
     }
     if id.x < dims.n && id.y < dims.m {
-        output[(id.z*dims.m + id.y) * dims.n + id.x] = acc;
+        output[(id.z*dims.m + id.y) * dims.n + id.x] = finish(acc, id.y, id.x);
     }
 }
