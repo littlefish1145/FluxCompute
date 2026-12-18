@@ -163,32 +163,38 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
             self.copy_into(input, &out)?;
             return Ok(out);
         }
-        let kernel = self.linear_kernel(include_str!("../shaders/scan.wgsl"))?;
-        let grid = self.linear_grid(len)?;
-        let a = self.allocate(len)?;
-        let b = self.allocate(len)?;
-        let mut current = input;
-        let mut batch = self.batch();
-        let mut stride = 1;
-        while stride < len {
-            let next = if stride.trailing_zeros() % 2 == 0 {
-                &a
-            } else {
-                &b
-            };
-            let params = self.upload(&[stride as u32])?;
-            batch = batch.push(
-                self.dispatch(&kernel)
-                    .bind(0, current)
-                    .bind(1, next)
-                    .bind(2, &params)
-                    .workgroups(grid),
-            );
-            current = next;
-            stride *= 2;
+        let width = 1usize << self.width().ilog2();
+        let tile = self.kernel_with(
+            include_str!("../shaders/scan_tile.wgsl"),
+            "main",
+            &[("width", width as f64)],
+        )?;
+        let mut current = self.allocate(len)?;
+        let mut batch = self.batch().push(
+            self.dispatch(&tile)
+                .bind(0, input)
+                .bind(1, &current)
+                .workgroups(self.grid(len.div_ceil(width))?),
+        );
+        if len > width {
+            let kernel = self.linear_kernel(include_str!("../shaders/scan.wgsl"))?;
+            let grid = self.linear_grid(len)?;
+            let mut next = self.allocate(len)?;
+            let mut stride = width;
+            while stride < len {
+                batch = batch.push(
+                    self.dispatch(&kernel)
+                        .bind(0, &current)
+                        .bind(1, &next)
+                        .push_words(&[stride as u32])
+                        .workgroups(grid),
+                );
+                std::mem::swap(&mut current, &mut next);
+                stride *= 4;
+            }
         }
         batch.submit()?;
-        Ok(current.clone())
+        Ok(current)
     }
 
     /// Count u32 values in `0..bins`. Values outside this range are ignored.
@@ -216,30 +222,54 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
             return Ok(out);
         }
         let padded = len.next_power_of_two();
-        let out = self.allocate(len)?;
         let scratch: Buffer<u32> = self.allocate(padded)?;
         let init = self.linear_kernel(include_str!("../shaders/sort_init.wgsl"))?;
-        let sort = self.linear_kernel(include_str!("../shaders/sort.wgsl"))?;
-        let grid = self.linear_grid(padded)?;
-        let mut batch = self.batch().push(
-            self.dispatch(&init)
-                .bind(0, input)
-                .bind(1, &scratch)
-                .workgroups(grid),
-        );
-        for log in 1..=padded.ilog2() {
-            let span = 1u32 << log;
-            for step in (0..log).rev() {
-                let params = self.upload(&[span, 1u32 << step])?;
-                batch = batch.push(
-                    self.dispatch(&sort)
-                        .bind(0, &scratch)
-                        .bind(1, &params)
-                        .workgroups(grid),
-                );
+        let width = (1usize << self.width().ilog2()).min(padded / 2);
+        let tile = self.kernel_with(
+            include_str!("../shaders/sort_tile.wgsl"),
+            "main",
+            &[("width", width as f64)],
+        )?;
+        let tile_grid = self.grid(padded / (width * 2))?;
+        let local = |span: u32| {
+            self.dispatch(&tile)
+                .bind(0, &scratch)
+                .push_words(&[span])
+                .workgroups(tile_grid)
+        };
+        let mut batch = self
+            .batch()
+            .push(
+                self.dispatch(&init)
+                    .bind(0, input)
+                    .bind(1, &scratch)
+                    .workgroups(self.linear_grid(padded)?),
+            )
+            .push(local(0));
+        if padded > width * 2 {
+            let sort = self.linear_kernel(include_str!("../shaders/sort.wgsl"))?;
+            let grid = self.linear_grid(padded / 2)?;
+            let mut span = width * 4;
+            while span <= padded {
+                let mut step = span / 2;
+                while step > width {
+                    batch = batch.push(
+                        self.dispatch(&sort)
+                            .bind(0, &scratch)
+                            .push_words(&[span as u32, step as u32])
+                            .workgroups(grid),
+                    );
+                    step /= 2;
+                }
+                batch = batch.push(local(span as u32));
+                span *= 2;
             }
         }
         batch.submit()?;
+        if padded == len {
+            return Ok(scratch);
+        }
+        let out = self.allocate(len)?;
         self.copy_into(&scratch, &out)?;
         Ok(out)
     }

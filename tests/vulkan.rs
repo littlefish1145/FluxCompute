@@ -392,3 +392,57 @@ fn tuning_persists_across_devices() -> Result<()> {
     std::fs::remove_file(path)?;
     Ok(())
 }
+
+#[test]
+fn scan_tree_and_bitonic_boundaries() -> Result<()> {
+    use rand::{Rng, SeedableRng};
+    if gpu().is_none() {
+        return Ok(());
+    }
+    let gpu = Gpu::auto()?;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(239);
+    for n in [
+        0usize, 1, 2, 3, 31, 63, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025,
+        4097, 65537,
+    ] {
+        let mut keys: Vec<u32> = (0..n)
+            .map(|i| {
+                if i % 19 == 0 {
+                    u32::MAX
+                } else {
+                    rng.random_range(0..1024)
+                }
+            })
+            .collect();
+        let input = gpu.upload(&keys)?;
+        let start = gpu.stats();
+        let sorted = gpu.sort(&input)?;
+        if n > 1 && n.is_power_of_two() {
+            assert_eq!(gpu.stats().submissions - start.submissions, 1);
+        }
+        keys.sort_unstable();
+        assert_eq!(sorted.to_vec()?, keys);
+        let mut floats: Vec<f32> = (0..n)
+            .map(|i| match i % 23 {
+                0 => 1e15,
+                1 => -1e15,
+                _ => rng.random_range(-1.0..1.0),
+            })
+            .collect();
+        let input = gpu.upload(&floats)?;
+        let start = gpu.stats();
+        let scanned = gpu.prefix_sum(&input)?;
+        if n > 1 {
+            assert_eq!(gpu.stats().submissions - start.submissions, 1);
+        }
+        let mut step = 1;
+        while step < n {
+            for i in (step..n).rev() {
+                floats[i] += floats[i - step];
+            }
+            step *= 2;
+        }
+        assert_eq!(scanned.to_vec()?, floats, "length {n}");
+    }
+    Ok(())
+}
