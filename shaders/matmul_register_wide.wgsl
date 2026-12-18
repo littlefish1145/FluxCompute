@@ -1,10 +1,9 @@
+struct Dimensions { m: u32, k: u32, n: u32 }
+var<push_constant> dims: Dimensions;
 @group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> output: array<vec4<f32>>;
 
-override m: u32;
-override k: u32;
-override n: u32;
 
 const block = 64u;
 const depth = 32u;
@@ -15,18 +14,18 @@ var<workgroup> left_tile: array<f32, 2112>;
 var<workgroup> right_tile: array<vec4<f32>, 512>;
 
 fn load_tile(slot: u32, row_base: u32, column_base: u32, base: u32) {
-    let a_stride = k / 4u;
-    let b_stride = n / 4u;
+    let a_stride = dims.k / 4u;
+    let b_stride = dims.n / 4u;
     let a_row = row_base + slot / 8u;
     let a_column = base / 4u + slot % 8u;
     let b_row = base + slot / columns;
     let b_column = column_base + slot % columns;
     var av = vec4<f32>(0.0);
     var bv = vec4<f32>(0.0);
-    if (m % block == 0u || a_row < m) && (k % depth == 0u || a_column < a_stride) {
+    if (dims.m % block == 0u || a_row < dims.m) && (dims.k % depth == 0u || a_column < a_stride) {
         av = a[a_row * a_stride + a_column];
     }
-    if (k % depth == 0u || b_row < k) && (n % block == 0u || b_column < b_stride) {
+    if (dims.k % depth == 0u || b_row < dims.k) && (dims.n % block == 0u || b_column < b_stride) {
         bv = b[b_row * b_stride + b_column];
     }
     let a_slot = slot % 8u * 4u * left_pitch + slot / 8u;
@@ -38,8 +37,8 @@ fn load_tile(slot: u32, row_base: u32, column_base: u32, base: u32) {
 }
 
 fn store_row(row: u32, col: u32, value: vec4<f32>) {
-    if m % block == 0u || row < m {
-        output[row * (n / 4u) + col] = value;
+    if dims.m % block == 0u || row < dims.m {
+        output[row * (dims.n / 4u) + col] = value;
     }
 }
 
@@ -62,7 +61,7 @@ fn main(
     var a6 = vec4<f32>(0.0);
     var a7 = vec4<f32>(0.0);
 
-    for (var base = 0u; base < k; base += depth) {
+    for (var base = 0u; base < dims.k; base += depth) {
         load_tile(lane, row_base, column_base, base);
         load_tile(lane + 128u, row_base, column_base, base);
         load_tile(lane + 256u, row_base, column_base, base);
@@ -84,7 +83,7 @@ fn main(
         workgroupBarrier();
     }
 
-    if n % block == 0u || col < n / 4u {
+    if dims.n % block == 0u || col < dims.n / 4u {
         store_row(row, col, a0);
         store_row(row + 8u, col, a1);
         store_row(row + 16u, col, a2);

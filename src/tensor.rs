@@ -764,24 +764,38 @@ impl TensorDesc {
                 .storage
                 .0
                 .reinterpret::<f32>(self.storage.len_bytes() / 4)?;
-            let mut terms = format!("{}u", gpu_index(self.storage_offset)?);
-            let mut divisors = [1u32; 2];
+            let count = gpu_index(self.numel / rows)?;
+            let mut params = vec![count, gpu_index(self.storage_offset)?];
+            let mut terms = String::from("var pos = layout_data[1]; var r = row; var t = k;");
+            // Only rank and the axis partition affect generated addressing instructions.
+            let mut remaining = [output.shape.len(), rank - output.shape.len()];
             for axis in (0..rank).rev() {
                 let index = usize::from(reduced(axis));
-                let var = ["row", "k"][index];
-                let size = gpu_index(self.shape[axis])?;
-                if size > 1 && self.strides[axis] != 0 {
-                    let stride = gpu_index(self.strides[axis])?;
+                let coord = ["r", "t"][index];
+                let slot = params.len();
+                params.push(gpu_index(self.shape[axis])?);
+                params.push(if self.shape[axis] == 1 {
+                    0
+                } else {
+                    gpu_index(self.strides[axis])?
+                });
+                remaining[index] -= 1;
+                if remaining[index] == 0 {
+                    write!(terms, "pos += {coord} * layout_data[{}];", slot + 1).unwrap();
+                } else {
                     write!(
                         terms,
-                        " + (({var} / {}u) % {size}u) * {stride}u",
-                        divisors[index]
+                        "pos += ({coord} % layout_data[{slot}]) * layout_data[{}]; {coord} /= layout_data[{slot}];",
+                        slot + 1
                     )
                     .unwrap();
                 }
-                divisors[index] = divisors[index].checked_mul(size).ok_or_else(overflow)?;
             }
-            let count = divisors[1];
+            let metadata = if params.len() <= 32 {
+                format!("var<push_constant> layout_data:array<u32,{}>;", params.len())
+            } else {
+                "@group(0) @binding(2) var<storage,read> layout_data:array<u32>;".into()
+            };
             let width = 1u32 << gpu.max_linear_width().min(256).ilog2();
             // Interleave adjacent output elements when the reduced axis is strided.
             let inner_stride = |reduce: bool| {
@@ -799,16 +813,21 @@ impl TensorDesc {
             };
             let lanes = count.min(limit).next_power_of_two();
             let source = format!(
-                "const width = {width}u; const lanes = {lanes}u;
-                const interleave = {interleave}; const count = {count}u; const average = {mean};
-                fn offset(row:u32,k:u32)->u32 {{return {terms};}}
+                "{metadata}
+                const width = {width}u; const lanes = {lanes}u;
+                const interleave = {interleave}; const average = {mean};
+                fn offset(row:u32,k:u32)->u32 {{ {terms} return pos; }}
                 {}",
                 include_str!("../shaders/reduce_axes.wgsl")
             );
             let kernel = gpu.kernel_with(&source, "main", &[])?;
-            gpu.dispatch(&kernel)
-                .bind(0, &input)
-                .bind(1, &result)
+            let command = gpu.dispatch(&kernel).bind(0, &input).bind(1, &result);
+            let command = if params.len() <= 32 {
+                command.push_words(&params)
+            } else {
+                command.bind(2, &gpu.upload(&params)?)
+            };
+            command
                 .workgroups(gpu.grid(rows.div_ceil((width / lanes) as usize))?)
                 .submit()?;
         }
@@ -901,14 +920,10 @@ impl TensorDesc {
         {
             let kernel = gpu.gemm_kernel(
                 include_str!("../shaders/matmul_register.wgsl"),
-                &[
-                    ("m", m as f64),
-                    ("n", n as f64),
-                    ("k", k as f64),
-                    ("rhs_transposed", u32::from(transposed).into()),
-                ],
+                &[("rhs_transposed", u32::from(transposed).into())],
             )?;
             gpu.dispatch(&kernel)
+                .push_words(&[gpu_index(m)?, gpu_index(k)?, gpu_index(n)?])
                 .bind(0, &a)
                 .bind(1, &b)
                 .bind(2, &out)
@@ -921,29 +936,20 @@ impl TensorDesc {
             return Ok(output);
         }
         let tile: usize = if large { 16 } else { 8 };
-        let mut constants = vec![
-            ("m", gpu_index(m)? as f64),
-            ("k", gpu_index(k)? as f64),
-            ("n", gpu_index(n)? as f64),
-            ("tile", tile as f64),
-            ("strided", 1.0),
-        ];
-        for (t, names) in [
-            (self, ["a_base", "a_batch", "a_row", "a_col_stride"]),
-            (other, ["b_base", "b_batch", "b_row_stride", "b_col"]),
-        ] {
-            constants.push((names[0], gpu_index(t.storage_offset)? as f64));
-            for i in 0..3 {
-                let stride = if t.shape[i] == 1 {
-                    0
-                } else {
-                    gpu_index(t.strides[i])?
-                };
-                constants.push((names[i + 1], stride as f64));
+        let mut params = vec![gpu_index(m)?, gpu_index(k)?, gpu_index(n)?];
+        for t in [self, other] {
+            params.push(gpu_index(t.storage_offset)?);
+            for (&size, &stride) in t.shape.iter().zip(&t.strides) {
+                params.push(if size == 1 { 0 } else { gpu_index(stride)? });
             }
         }
-        let kernel = gpu.kernel_with(include_str!("../shaders/matmul.wgsl"), "main", &constants)?;
+        let kernel = gpu.kernel_with(
+            include_str!("../shaders/matmul.wgsl"),
+            "main",
+            &[("tile", tile as f64), ("strided", 1.0)],
+        )?;
         gpu.dispatch(&kernel)
+            .push_words(&params)
             .bind(0, &a)
             .bind(1, &b)
             .bind(2, &out)
@@ -1089,7 +1095,7 @@ impl TensorDesc {
         gpu.kernel_with(
             &format!("{}\n{body}", include_str!("../shaders/row_map_reduce.wgsl")),
             "main",
-            &[("lanes", lanes.into()), ("cols", cols.into())],
+            &[("lanes", lanes.into())],
         )
     }
 
@@ -1116,6 +1122,7 @@ impl TensorDesc {
         "#,
         )?;
         gpu.dispatch(&kernel)
+            .push_words(&[gpu_index(cols)?])
             .bind(0, &y)
             .bind(1, &g)
             .bind(2, &out)
@@ -1183,6 +1190,7 @@ impl TensorDesc {
         .replace("EPS_BITS", &format!("{}u", eps.to_bits()));
         let kernel = self.row_kernel(cols, &body)?;
         gpu.dispatch(&kernel)
+            .push_words(&[gpu_index(cols)?])
             .bind(0, &x)
             .bind(1, &w)
             .bind(2, &b)
@@ -1222,11 +1230,11 @@ impl TensorDesc {
                 "main",
                 &[
                     ("lanes", lanes.into()),
-                    ("columns", columns.into()),
                     ("safe_rows", u32::from(safe).into()),
                 ],
             )?;
             gpu.dispatch(&kernel)
+                .push_words(&[columns])
                 .bind(0, &input)
                 .bind(1, &result)
                 .workgroups(gpu.grid(self.numel / columns as usize)?)

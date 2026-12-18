@@ -1,11 +1,10 @@
+struct Dimensions { m: u32, k: u32, n: u32 }
+var<push_constant> dims: Dimensions;
 @group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> output: array<vec4<f32>>;
 
 override rhs_transposed: u32 = 0u;
-override m: u32;
-override k: u32;
-override n: u32;
 
 const block = 64u;
 const depth = 16u;
@@ -19,12 +18,12 @@ fn main(
     @builtin(local_invocation_id) local: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
-    let a_stride = k / 4u;
-    let b_stride = n / 4u;
+    let a_stride = dims.k / 4u;
+    let b_stride = dims.n / 4u;
     let row_base = group.y * block;
-    let a_start = group.z * m * a_stride;
-    let b_start = group.z * k * b_stride;
-    let out_start = group.z * m * b_stride;
+    let a_start = group.z * dims.m * a_stride;
+    let b_start = group.z * dims.k * b_stride;
+    let out_start = group.z * dims.m * b_stride;
     let col = group.x * columns + local.x;
     let row = row_base + local.y;
     let a_row = row_base + lane / 4u;
@@ -35,18 +34,18 @@ fn main(
     var accum2 = vec4<f32>(0.0);
     var accum3 = vec4<f32>(0.0);
 
-    for (var base = 0u; base < k; base += depth) {
+    for (var base = 0u; base < dims.k; base += depth) {
         var av = vec4<f32>(0.0);
         var bv = vec4<f32>(0.0);
-        if a_row < m && base / 4u + a_col < a_stride {
+        if a_row < dims.m && base / 4u + a_col < a_stride {
             av = a[a_start + a_row * a_stride + base / 4u + a_col];
         }
         if rhs_transposed != 0u {
             let r = group.x * block + lane / 4u;
-            if r < n && base / 4u + a_col < a_stride {
+            if r < dims.n && base / 4u + a_col < a_stride {
                 bv = b[b_start + r * a_stride + base / 4u + a_col];
             }
-        } else if base + b_row < k && col < b_stride {
+        } else if base + b_row < dims.k && col < b_stride {
             bv = b[b_start + (base + b_row) * b_stride + col];
         }
         let a_slot = a_col * 4u * block + lane / 4u;
@@ -75,9 +74,9 @@ fn main(
     }
 
     if col < b_stride {
-        if row < m { output[out_start + row * b_stride + col] = accum0; }
-        if row + 16u < m { output[out_start + (row + 16u) * b_stride + col] = accum1; }
-        if row + 32u < m { output[out_start + (row + 32u) * b_stride + col] = accum2; }
-        if row + 48u < m { output[out_start + (row + 48u) * b_stride + col] = accum3; }
+        if row < dims.m { output[out_start + row * b_stride + col] = accum0; }
+        if row + 16u < dims.m { output[out_start + (row + 16u) * b_stride + col] = accum1; }
+        if row + 32u < dims.m { output[out_start + (row + 32u) * b_stride + col] = accum2; }
+        if row + 48u < dims.m { output[out_start + (row + 48u) * b_stride + col] = accum3; }
     }
 }

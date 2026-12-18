@@ -1,5 +1,5 @@
 override lanes: u32;
-override cols: u32;
+var<push_constant> cols: u32;
 var<workgroup> scratch: array<f32, 256>;
 
 fn row_sum(lane: u32, value: f32) -> f32 {

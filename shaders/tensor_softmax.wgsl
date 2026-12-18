@@ -3,7 +3,7 @@
 
 override safe_rows: u32 = 0u;
 override lanes: u32;
-override columns: u32;
+var<push_constant> columns: u32;
 var<workgroup> scratch: array<u32, 256>;
 
 // Order FP32 bit patterns with ordinary unsigned max, and make every NaN

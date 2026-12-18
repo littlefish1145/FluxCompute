@@ -1,10 +1,9 @@
+struct Dimensions { m: u32, k: u32, n: u32 }
+var<push_constant> dims: Dimensions;
 @group(0) @binding(0) var<storage, read> a: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> output: array<vec4<f32>>;
 
-override m: u32;
-override k: u32;
-override n: u32;
 
 const block = 128u;
 const depth = 16u;
@@ -14,18 +13,18 @@ var<workgroup> left_tile: array<f32, 2080>;
 var<workgroup> right_tile: array<vec4<f32>, 512>;
 
 fn load_tile(slot: u32, row_base: u32, col_base: u32, base: u32) {
-    let a_stride = k / 4u;
-    let b_stride = n / 4u;
+    let a_stride = dims.k / 4u;
+    let b_stride = dims.n / 4u;
     let a_row = row_base + slot / 4u;
     let a_col = base / 4u + slot % 4u;
     let b_row = base + slot / columns;
     let b_col = col_base + slot % columns;
     var av = vec4<f32>(0.0);
     var bv = vec4<f32>(0.0);
-    if (m % block == 0u || a_row < m) && (k % depth == 0u || a_col < a_stride) {
+    if (dims.m % block == 0u || a_row < dims.m) && (dims.k % depth == 0u || a_col < a_stride) {
         av = a[a_row * a_stride + a_col];
     }
-    if (k % depth == 0u || b_row < k) && (n % block == 0u || b_col < b_stride) {
+    if (dims.k % depth == 0u || b_row < dims.k) && (dims.n % block == 0u || b_col < b_stride) {
         bv = b[b_row * b_stride + b_col];
     }
     let a_slot = slot % 4u * 4u * left_pitch + slot / 4u;
@@ -37,12 +36,12 @@ fn load_tile(slot: u32, row_base: u32, col_base: u32, base: u32) {
 }
 
 fn store_values(row: u32, col: u32, lower: vec4<f32>, upper: vec4<f32>) {
-    if m % block == 0u || row < m {
-        let stride = n / 4u;
-        if n % block == 0u || col < stride {
+    if dims.m % block == 0u || row < dims.m {
+        let stride = dims.n / 4u;
+        if dims.n % block == 0u || col < stride {
             output[row * stride + col] = lower;
         }
-        if n % block == 0u || col + 16u < stride {
+        if dims.n % block == 0u || col + 16u < stride {
             output[row * stride + col + 16u] = upper;
         }
     }
@@ -75,7 +74,7 @@ fn main(
     var low7 = vec4<f32>(0.0);
     var high7 = vec4<f32>(0.0);
 
-    for (var base = 0u; base < k; base += depth) {
+    for (var base = 0u; base < dims.k; base += depth) {
         load_tile(lane, row_base, col_base, base);
         load_tile(lane + 256u, row_base, col_base, base);
         workgroupBarrier();

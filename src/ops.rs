@@ -306,7 +306,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
             && k >= 32
             && n.is_multiple_of(4)
             && k.is_multiple_of(4);
-        let mut constants = vec![("m", m as f64), ("k", k as f64), ("n", n as f64)];
+        let mut constants = Vec::new();
         let (source, block) =
             if registers && m >= 768 && n >= 768 && self.0.core.shared_memory >= 16512 {
                 (include_str!("../shaders/matmul_register_large.wgsl"), 128)
@@ -331,8 +331,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
         } else {
             self.kernel_with(source, "main", &constants)?
         };
+        let params = [m as u32, k as u32, n as u32, 0, 0, 0, 0, 0, 0, 0, 0];
         let dispatch = self
             .dispatch(&kernel)
+            .push_words(&params[..if registers { 3 } else { 11 }])
             .bind(0, a)
             .bind(1, b)
             .bind(2, &out)

@@ -219,7 +219,7 @@ pub struct Dispatch {
     kernel: Kernel,
     bindings: Vec<Binding>,
     groups: [u32; 3],
-    scalar: Option<f32>,
+    params: Vec<u32>,
     error: Option<Error>,
 }
 
@@ -268,7 +268,7 @@ impl Gpu {
             kernel: kernel.clone(),
             bindings: Vec::new(),
             groups: [1, 1, 1],
-            scalar: None,
+            params: Vec::new(),
             error: self.same(&kernel.gpu, "kernel").err(),
         }
     }
@@ -542,14 +542,14 @@ impl Recorder {
                 );
             }
         }
-        if let Some(value) = dispatch.scalar {
+        if !dispatch.params.is_empty() {
             unsafe {
                 device.cmd_push_constants(
                     self.command,
                     pipeline.layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    bytemuck::bytes_of(&value),
+                    bytemuck::cast_slice(&dispatch.params),
                 )
             };
         }
@@ -578,8 +578,13 @@ impl Recorder {
 
 impl Dispatch {
     /// Provide the single WGSL f32 push constant without specializing the pipeline.
-    pub fn push_f32(mut self, value: f32) -> Self {
-        self.scalar = Some(value);
+    pub fn push_f32(self, value: f32) -> Self {
+        self.push_words(&[value.to_bits()])
+    }
+
+    /// Supply the WGSL push block in native 32-bit words, including any padding.
+    pub fn push_words(mut self, words: &[u32]) -> Self {
+        self.params = words.to_vec();
         self
     }
 
@@ -710,9 +715,9 @@ impl Batch {
                 return Err(error);
             }
             gpu.same(&command.gpu, "dispatch")?;
-            if command.kernel.pipeline.push_f32 != command.scalar.is_some() {
+            if command.kernel.pipeline.push_bytes as usize != command.params.len() * 4 {
                 return Err(Error::Argument(
-                    "dispatch f32 push constant does not match kernel".into(),
+                    "dispatch push constant size does not match kernel".into(),
                 ));
             }
             for (count, max) in command.groups.into_iter().zip(gpu.0.core.grid_limits) {

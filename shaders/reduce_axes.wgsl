@@ -6,6 +6,7 @@ var<workgroup> scratch: array<f32,256>;
 fn main(@builtin(workgroup_id) group: vec3<u32>,
         @builtin(num_workgroups) grid: vec3<u32>,
         @builtin(local_invocation_index) lane: u32) {
+    let count = layout_data[0];
     let block = group.x + group.y * grid.x;
     let tile = width / lanes;
     let row = block * tile + select(lane / lanes, lane % tile, interleave);
