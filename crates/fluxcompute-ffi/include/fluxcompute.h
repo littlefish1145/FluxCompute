@@ -45,6 +45,7 @@ void flux_storage_free(FluxStorage *storage);
 int32_t flux_storage_write(const FluxStorage *storage, const uint8_t *bytes, size_t len);
 int32_t flux_view_check(const FluxView *view);
 int32_t flux_view_read(const FluxView *view, uint8_t *bytes, size_t len);
+int32_t flux_cast_float(const FluxView *src, const FluxView *dst);
 int32_t flux_copy_into_view_f32(const FluxView *src, const FluxView *dst);
 int32_t flux_view_copy(const FluxView *src, const FluxStorage *dst);
 int32_t flux_add_scalar_f32(const FluxView *view, float scalar, FluxStorage **out);

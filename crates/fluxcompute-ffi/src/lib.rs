@@ -201,6 +201,17 @@ pub unsafe extern "C" fn flux_view_read(view: *const FluxView, bytes: *mut u8, l
 /// # Safety
 /// Both storage handles and the view metadata must remain live during the call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_cast_float(src: *const FluxView, dst: *const FluxView) -> i32 {
+    boundary(|| {
+        let src = unsafe { descriptor(src) }?;
+        let dst = unsafe { descriptor(dst) }?;
+        src.cast_float_into(&dst)
+    })
+}
+
+/// # Safety
+/// Both storage handles and view metadata must remain live during the call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_copy_into_view_f32(
     src: *const FluxView,
     dst: *const FluxView,

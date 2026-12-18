@@ -36,3 +36,37 @@ class HalfGemm(unittest.TestCase):
             y = torch.nn.functional.linear(a, b, c)
             torch.testing.assert_close(y.cpu(), (x.float() @ w.float().T + bias.float()).half(),
                                        rtol=0.0011, atol=0.0001)
+
+    def test_float_cast(self):
+        x = torch.tensor([0., -0., 1., -13.25, 1e-6, 65504., 1e6,
+                          float("inf"), -float("inf"), float("nan"), 0.1])
+        actual = x.to("flux").half().float().cpu()
+        torch.testing.assert_close(actual, x.half().float(), equal_nan=True, atol=0, rtol=0)
+        x = torch.randn(5, 9)
+        device = x.to("flux")[:, 1::2].half()
+        for op in (torch.sum, torch.mean):
+            for dtype in (torch.float16, torch.float32):
+                torch.testing.assert_close(op(device, 0, dtype=dtype).cpu(),
+                                           op(x[:, 1::2].half(), 0, dtype=dtype))
+
+    def test_mixed_adamw(self):
+        import copy
+        model = torch.nn.Linear(64, 32)
+        batches = [(torch.randn(32, 64), torch.randn(32, 32)) for _ in range(4)]
+        def train(device):
+            layer = copy.deepcopy(model).to(device)
+            opt = torch.optim.AdamW(layer.parameters(), lr=0.001, foreach=False, fused=False)
+            trace = []
+            for features, target in batches:
+                opt.zero_grad(set_to_none=True)
+                pred = torch.nn.functional.linear(features.to(device).half(),
+                    layer.weight.half(), layer.bias.half()).float()
+                delta = pred - target.to(device)
+                loss = (delta * delta).mean()
+                loss.backward()
+                trace.extend([loss.detach(), layer.weight.grad, layer.bias.grad])
+                opt.step()
+            for param in layer.parameters():
+                trace.extend([param.detach(), opt.state[param]["exp_avg"], opt.state[param]["exp_avg_sq"]])
+            return [v.cpu() for v in trace]
+        torch.testing.assert_close(train("flux"), train("cpu"), rtol=2e-3, atol=4e-5)

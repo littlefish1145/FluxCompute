@@ -263,6 +263,12 @@ bool full_storage(const at::Tensor& tensor) {
 
 at::Tensor& flux_copy(at::Tensor& dst, const at::Tensor& src, bool /*non_blocking*/) {
     TORCH_CHECK(dst.sizes() == src.sizes(), "FluxCompute copy requires matching shapes");
+    if (dst.device().type() == device_type && src.device().type() == device_type &&
+        dst.scalar_type() != src.scalar_type()) {
+        auto source = describe(src), dest = describe(dst);
+        check(flux_cast_float(&source, &dest));
+        return dst;
+    }
     TORCH_CHECK(dst.scalar_type() == src.scalar_type(), "FluxCompute copy requires matching dtypes");
     if (dst.is_same(src) || dst.numel() == 0) return dst;
 
@@ -490,6 +496,13 @@ at::Tensor gelu(const at::Tensor& self, c10::string_view approximate) {
 template <FluxReduceOp op>
 at::Tensor reduce_axes(const at::Tensor& self, at::OptionalIntArrayRef dims, bool keepdim,
                        std::optional<at::ScalarType> dtype) {
+    if (self.scalar_type() == at::kHalf) {
+        TORCH_CHECK_NOT_IMPLEMENTED(!dtype || *dtype == at::kHalf || *dtype == at::kFloat,
+                                    "FP16 axis reductions require FP16 or FP32 output");
+        auto promoted = self.contiguous().to(at::kFloat);
+        auto result = reduce_axes<op>(promoted, dims, keepdim, at::kFloat);
+        return result.to(dtype.value_or(at::kHalf));
+    }
     TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() == at::kFloat && dtype.value_or(at::kFloat) == at::kFloat,
                                 "FluxCompute axis reductions require FP32");
     const auto rank = std::max<int64_t>(1, self.dim());

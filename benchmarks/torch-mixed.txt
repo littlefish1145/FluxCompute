@@ -1,0 +1,8 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU FP32 to FP16 to FP32 warmup=10 samples=30
+device op shape wall_p50_us wall_p95_us host_p50_us dispatches
+flux mixed_linear (32, 64) 222.1 308.5 175.6 5
+cuda mixed_linear (32, 64) 89.8 145.5 82.3 None
+flux mixed_linear (127, 65) 195.3 259.0 144.5 5
+cuda mixed_linear (127, 65) 70.5 81.2 62.4 None
+flux mixed_linear (128, 512) 216.2 262.5 131.4 5
+cuda mixed_linear (128, 512) 66.9 87.4 55.0 None

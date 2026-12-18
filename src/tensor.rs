@@ -401,6 +401,63 @@ impl TensorDesc {
         self.device().copy_into(&packed.storage.0, &storage.0)
     }
 
+    /// Convert between FP16 and FP32 on device. One lane owns a whole packed word.
+    pub fn cast_float_into(&self, dst: &Self) -> Result<()> {
+        let gpu = self.device();
+        gpu.same(dst.device(), "cast destination")?;
+        if self.shape != dst.shape || !dst.is_packed() {
+            return Err(argument(
+                "float cast requires matching shapes and contiguous destination",
+            ));
+        }
+        let body = match (self.dtype, dst.dtype) {
+            (DType::F32, DType::F16) => {
+                r#"
+                @group(0) @binding(0) var<storage,read> x:array<f32>;
+                @group(0) @binding(1) var<storage,read_write> y:array<u32>;
+                fn compute_at(i:u32) {
+                    if i>=arrayLength(&y) { return; }
+                    var pair=vec2<f32>(x[2u*i],0.0);
+                    if 2u*i+1u<arrayLength(&x) {pair.y=x[2u*i+1u];}
+                    y[i]=pack2x16float(pair);
+                }"#
+            }
+            (DType::F16, DType::F32) => {
+                r#"
+                @group(0) @binding(0) var<storage,read> x:array<u32>;
+                @group(0) @binding(1) var<storage,read_write> y:array<f32>;
+                fn compute_at(i:u32) {
+                    if i>=arrayLength(&x) {return;}
+                    let pair=unpack2x16float(x[i]);
+                    y[2u*i]=pair.x;
+                    if 2u*i+1u<arrayLength(&y) {y[2u*i+1u]=pair.y;}
+                }"#
+            }
+            _ => return Err(argument("expected FP16 to FP32 or FP32 to FP16")),
+        };
+        if self.numel == 0 {
+            return Ok(());
+        }
+        if self.storage.shares_allocation(&dst.storage) {
+            return Err(argument("cast destination aliases input"));
+        }
+        let src = self.packed()?;
+        let input = src
+            .storage
+            .0
+            .reinterpret::<u32>(src.storage.len_bytes().div_ceil(4))?;
+        let out = dst
+            .storage
+            .0
+            .reinterpret::<u32>(dst.storage.len_bytes().div_ceil(4))?;
+        gpu.dispatch(&gpu.linear_kernel(body)?)
+            .bind(0, &input)
+            .bind(1, &out)
+            .workgroups(gpu.linear_grid(self.numel.div_ceil(2))?)
+            .submit()?;
+        Ok(())
+    }
+
     /// Copy FP32 gradients into nonoverlapping slices without changing storage identity.
     pub fn copy_into_view_f32(&self, dst: &Self) -> Result<()> {
         let gpu = self.device();

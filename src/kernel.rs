@@ -204,7 +204,9 @@ impl Gpu {
         let caps = self.capabilities();
         let core = &self.0.core;
         let mut naga_caps = valid::Capabilities::default();
-        naga_caps.insert(valid::Capabilities::PUSH_CONSTANT);
+        naga_caps.insert(
+            valid::Capabilities::PUSH_CONSTANT | valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        );
         naga_caps.set(valid::Capabilities::SHADER_FLOAT16, caps.fp16);
         naga_caps.set(valid::Capabilities::SUBGROUP, caps.subgroups);
         let info = valid::Validator::new(valid::ValidationFlags::all(), naga_caps)
