@@ -263,6 +263,32 @@ pub unsafe extern "C" fn flux_fill_f32(view: *const FluxView, value: f32) -> i32
 /// # Safety
 /// The input views must be valid and `out` must point to a writable storage pointer.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_gemm_f16(
+    left: *const FluxView,
+    right: *const FluxView,
+    bias: *const FluxView,
+    alpha: f32,
+    beta: f32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let lhs = unsafe { descriptor(left) }?;
+        let rhs = unsafe { descriptor(right) }?;
+        let bias = if bias.is_null() {
+            None
+        } else {
+            Some(unsafe { descriptor(bias) }?)
+        };
+        let result = lhs.gemm_f16(&rhs, bias.as_ref(), alpha, beta)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The views and output pointer must remain valid during this call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_bmm_f32(
     left: *const FluxView,
     right: *const FluxView,

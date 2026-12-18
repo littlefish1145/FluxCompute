@@ -934,6 +934,121 @@ impl TensorDesc {
         )
     }
 
+    /// FP16 storage with FP32 accumulation. Two or three logical dimensions,
+    /// with optional broadcast affine output on rank-two products.
+    pub fn gemm_f16(
+        &self,
+        right: &Self,
+        bias: Option<&Self>,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<Self> {
+        let gpu = self.device();
+        gpu.same(right.device(), "FP16 right matrix")?;
+        if !gpu.0.core.storage16 || self.dtype != DType::F16 || right.dtype != DType::F16 {
+            return Err(argument(
+                "FP16 GEMM requires half inputs and storageBuffer16BitAccess",
+            ));
+        }
+        let (batch, m, k, n, shape) = match (self.shape.as_slice(), right.shape.as_slice()) {
+            ([m, k], [j, n]) if k == j => (1, *m, *k, *n, vec![*m, *n]),
+            ([b, m, k], [d, j, n]) if b == d && k == j && bias.is_none() => {
+                (*b, *m, *k, *n, vec![*b, *m, *n])
+            }
+            _ => return Err(argument("invalid FP16 GEMM shapes")),
+        };
+        let bias = match bias {
+            Some(t) => {
+                gpu.same(t.device(), "FP16 bias")?;
+                if t.dtype != DType::F16 {
+                    return Err(argument("FP16 bias required"));
+                }
+                Some(t.expand(shape.clone())?)
+            }
+            None => None,
+        };
+        let size = element_count(&shape)?;
+        gpu_index(size)?;
+        let out: Buffer<u16> = gpu.allocate(size)?;
+        let result = Self::with_format(
+            StorageHandle::from_buffer(&out)?,
+            shape,
+            DType::F16,
+            MemoryFormat::Contiguous,
+        )?;
+        if size == 0 {
+            return Ok(result);
+        }
+        let inner = if alpha == 0.0 { 0 } else { k };
+        let transpose = right.storage_offset == 0
+            && right.storage.len_bytes() / 2 == right.numel
+            && right.strides.ends_with(&[1, k])
+            && (batch == 1 || right.strides[0] == k * n);
+        let (a, b) = if inner == 0 {
+            // Never bind empty storage. No matrix load executes with K=0.
+            let dummy = gpu.allocate::<u16>(1)?;
+            (dummy.clone(), dummy)
+        } else {
+            gpu_index(self.numel)?;
+            gpu_index(right.numel)?;
+            let a = self.packed()?.storage.0.reinterpret::<u16>(self.numel)?;
+            let b = if transpose {
+                right.storage.0.reinterpret::<u16>(right.numel)?
+            } else {
+                right.packed()?.storage.0.reinterpret::<u16>(right.numel)?
+            };
+            (a, b)
+        };
+        let mut params = [
+            gpu_index(m)?,
+            gpu_index(inner)?,
+            gpu_index(n)?,
+            u32::from(transpose),
+            alpha.to_bits(),
+            0,
+            0,
+            0,
+            0,
+        ];
+        let bias_buffer = if let Some(t) = bias.filter(|_| beta != 0.0) {
+            params[5] = beta.to_bits();
+            params[6] = gpu_index(t.storage_offset)?;
+            params[7] = gpu_index(t.strides[0])?;
+            params[8] = gpu_index(t.strides[1])?;
+            t.storage.0.reinterpret::<u16>(t.storage.len_bytes() / 2)?
+        } else {
+            a.clone()
+        };
+        let coop = gpu.capabilities().cooperative_f16
+            && inner != 0
+            && [m, inner, n].iter().all(|d| d.is_multiple_of(16));
+        let (kernel, block) = if coop {
+            let tile = if m % 32 == 0 && n % 32 == 0 { 32 } else { 16 };
+            match gpu.half_kernel(tile) {
+                Ok(k) => (k, tile),
+                Err(Error::Vulkan(_)) => (gpu.half_kernel(8)?, 8),
+                Err(err) => return Err(err),
+            }
+        } else {
+            (gpu.half_kernel(8)?, 8)
+        };
+        // Descriptor sizes are word-aligned, shader bounds use logical FP16 dimensions.
+        let words = |t: &Buffer<u16>| t.reinterpret::<u32>(t.len().div_ceil(2));
+        gpu.dispatch(&kernel)
+            .bind(0, &words(&a)?)
+            .bind(1, &words(&b)?)
+            .bind(2, &words(&out)?)
+            .bind(3, &words(&bias_buffer)?)
+            .push_words(&params)
+            .workgroups([
+                gpu_index(n.div_ceil(block))?,
+                gpu_index(m.div_ceil(block))?,
+                gpu_index(batch)?,
+            ])
+            .submit()?;
+        Ok(result)
+    }
+
     /// Strided batched contraction, with the batch index mapped to workgroup Z.
     pub fn bmm_f32(&self, other: &Self) -> Result<Self> {
         let (out, command) = self.contract_batch(other, None)?;

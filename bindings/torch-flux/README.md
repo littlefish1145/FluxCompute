@@ -166,3 +166,11 @@ mm 从两次调度降到一次，addmm 从四次降到一次。38 项 Torch 和 
 FP32 cumsum 支持单个正轴、负轴、标量和空张量。任意轴按逻辑段索引，非连续视图先在设备上打包。flip 在设备上逐轴反向，用于 Autograd 反向扫描。tests/test_scan.py 在随机切片、空张量、跨块长行和多轴翻转上与 CPU 对照。41 项 Torch 测试及 26 项 Rust 测试通过，另有显存测试需单独运行。
 
 [bench_scan.py 测量结果](../../benchmarks/torch-scan.txt)来自 RTX 5060 Laptop 驻留 FP32 输入，预热 10 次、同步 30 次。1024×128 末轴扫描端到端 P50 为 89.3 微秒，CUDA Eager 为 18.8 微秒。1000 万长向量为 3954.4 和 262.9 微秒。长向量仍有 9 次调度并反复访问全局缓冲，保留原浮点加法树限制了进一步合并。接入分段寻址后复测 Rust 的长向量 P50 为 4337.4 微秒，之前为 4262.5 微秒。
+
+## FP16 存储、FP32 累加的矩阵乘法
+
+mm、bmm 和 addmm 接受 FP16 输入并返回 FP16。FP32 API 保留原精度。需要 storageBuffer16BitAccess。通用 8×8 分块路径处理尾部和不具备协作矩阵能力的设备。硬件路径检查 KHR cooperative matrix 的 16×16×16 精确类型、计算阶段、32 线程子组、完整子组特性、Vulkan 内存模型和设备作用域。对齐时以每子组 16×16 或 32×32 输出运行。编译产物来自 shaders/half_gemm.comp，执行 shaders/build_half.ps1 可用 Vulkan SDK 重新生成三个 SPIR-V 模块并运行 spirv-val。模块只通过内部固定布局注册，沿用同一 Vulkan 队列与 pipeline 缓存。
+
+RTX 5060 Laptop 的 tests/half.rs 实测创建了三条 pipeline，Rust 工作区 27 项测试通过，启用 Khronos 验证层后没有 VUID 报错。Torch 43 项测试通过，包括随机半精度矩阵、转置、奇数尺寸、K 为零及 mm/bmm 一阶梯度。仅测试矩阵路径，不代表全模型 AMP 支持。
+
+[bench_half.py 结果](../../benchmarks/half-gemm.txt)使用设备驻留 FP16、FP32 累加，关闭 CUDA 低精度归约和 TF32。10 次预热、30 次同步。1024 方阵转置右乘 Vulkan 端到端 P50 为 495.6 微秒，CUDA Eager 为 129.5 微秒。小矩阵 8×128×256 为 81.6 与 19.6 微秒。全部形状仍落后，下一步应测设备执行与内存访问，不从扩展支持推断硬件利用率。

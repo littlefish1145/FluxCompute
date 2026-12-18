@@ -435,15 +435,25 @@ at::Tensor bmm(const at::Tensor& self, const at::Tensor& other) {
     const auto left = describe(self);
     const auto right = describe(other);
     FluxStorage* result = nullptr;
-    check(flux_bmm_f32(&left, &right, &result));
-    return from_storage(result, {self.size(0), self.size(1), other.size(2)}, at::kFloat);
+    if (self.scalar_type() == at::kHalf) {
+        TORCH_CHECK(self.dim() == 3 && other.dim() == 3, "invalid matrix rank");
+        check(flux_gemm_f16(&left, &right, nullptr, 1.0f, 0.0f, &result));
+    } else {
+        check(flux_bmm_f32(&left, &right, &result));
+    }
+    return from_storage(result, {self.size(0), self.size(1), other.size(2)}, self.scalar_type());
 }
 at::Tensor mm(const at::Tensor& self, const at::Tensor& other) {
     const auto left = describe(self);
     const auto right = describe(other);
     FluxStorage* result = nullptr;
-    check(flux_mm_f32(&left, &right, &result));
-    return from_storage(result, {self.size(0), other.size(1)}, at::kFloat);
+    if (self.scalar_type() == at::kHalf) {
+        TORCH_CHECK(self.dim() == 2 && other.dim() == 2, "invalid matrix rank");
+        check(flux_gemm_f16(&left, &right, nullptr, 1.0f, 0.0f, &result));
+    } else {
+        check(flux_mm_f32(&left, &right, &result));
+    }
+    return from_storage(result, {self.size(0), other.size(1)}, self.scalar_type());
 }
 
 std::tuple<at::Tensor, int64_t> mm_profiled(const at::Tensor& self, const at::Tensor& other) {
@@ -461,8 +471,12 @@ at::Tensor addmm(const at::Tensor& self, const at::Tensor& left, const at::Tenso
     auto lhs = describe(left);
     auto rhs = describe(right);
     FluxStorage* result = nullptr;
-    check(flux_addmm_f32(&bias, &lhs, &rhs, alpha.toFloat(), beta.toFloat(), &result));
-    return from_storage(result, {left.size(0), right.size(1)}, at::kFloat);
+    if (left.scalar_type() == at::kHalf) {
+        check(flux_gemm_f16(&lhs, &rhs, &bias, alpha.toFloat(), beta.toFloat(), &result));
+    } else {
+        check(flux_addmm_f32(&bias, &lhs, &rhs, alpha.toFloat(), beta.toFloat(), &result));
+    }
+    return from_storage(result, {left.size(0), right.size(1)}, left.scalar_type());
 }
 
 at::Tensor gelu(const at::Tensor& self, c10::string_view approximate) {

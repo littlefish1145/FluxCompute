@@ -50,6 +50,7 @@ int32_t flux_view_copy(const FluxView *src, const FluxStorage *dst);
 int32_t flux_add_scalar_f32(const FluxView *view, float scalar, FluxStorage **out);
 int32_t flux_storage_copy_prefix(const FluxStorage *src, const FluxStorage *dst);
 int32_t flux_fill_f32(const FluxView *view, float scalar);
+int32_t flux_gemm_f16(const FluxView *a,const FluxView *b,const FluxView *bias,float alpha,float beta,FluxStorage **out);
 int32_t flux_bmm_f32(const FluxView *left, const FluxView *right, FluxStorage **out);
 int32_t flux_mm_f32(const FluxView *left, const FluxView *right, FluxStorage **out);
 int32_t flux_addmm_f32(const FluxView *bias, const FluxView *left, const FluxView *right,

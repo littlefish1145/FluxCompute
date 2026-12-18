@@ -87,6 +87,9 @@ pub struct Capabilities {
     pub limits: Limits,
     pub timestamps: bool,
     pub fp16: bool,
+    pub storage16: bool,
+    /// Device supports the 16x16x16 FP16-input FP32-accumulator subgroup variant.
+    pub cooperative_f16: bool,
     pub subgroups: bool,
 }
 
@@ -382,7 +385,7 @@ fn open_vulkan(preference: PowerPreference) -> Result<(Core, Capabilities)> {
         .queue_family_index(family)
         .queue_priorities(&[1.0])];
     let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }?;
-    let names: Vec<_> = extensions
+    let mut names: Vec<_> = extensions
         .iter()
         .filter(|extension| {
             (unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) })
@@ -390,19 +393,79 @@ fn open_vulkan(preference: PowerPreference) -> Result<(Core, Capabilities)> {
         })
         .map(|_| ash::khr::portability_subset::NAME.as_ptr())
         .collect();
-    let device = unsafe {
-        instance.create_device(
-            physical,
-            &vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queues)
-                .enabled_extension_names(&names)
-                .enabled_features(&core_features)
-                .push_next(&mut enabled11)
-                .push_next(&mut enabled12),
-            None,
-        )
+    let has_extension = |name: &CStr| {
+        extensions
+            .iter()
+            .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
+    };
+    let mut cooperative_f16 = false;
+    if storage16
+        && fp16
+        && features12.vulkan_memory_model != 0
+        && features12.vulkan_memory_model_device_scope != 0
+        && subgroup.subgroup_size == 32
+        && has_extension(ash::khr::cooperative_matrix::NAME)
+        && has_extension(ash::ext::subgroup_size_control::NAME)
+    {
+        let mut coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut full = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut stages = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+        unsafe {
+            instance.get_physical_device_features2(
+                physical,
+                &mut vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut coop)
+                    .push_next(&mut full),
+            );
+            instance.get_physical_device_properties2(
+                physical,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut stages),
+            );
+        }
+        let ext = ash::khr::cooperative_matrix::Instance::new(&owner._entry, instance);
+        let matrix_types =
+            unsafe { ext.get_physical_device_cooperative_matrix_properties(physical) };
+        cooperative_f16 = coop.cooperative_matrix != 0
+            && full.compute_full_subgroups != 0
+            && stages
+                .cooperative_matrix_supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && matrix_types.is_ok_and(|list| {
+                list.iter().any(|v| {
+                    v.scope == vk::ScopeKHR::SUBGROUP
+                        && (v.m_size, v.n_size, v.k_size) == (16, 16, 16)
+                        && v.a_type == vk::ComponentTypeKHR::FLOAT16
+                        && v.b_type == vk::ComponentTypeKHR::FLOAT16
+                        && v.c_type == vk::ComponentTypeKHR::FLOAT32
+                        && v.result_type == vk::ComponentTypeKHR::FLOAT32
+                        && v.saturating_accumulation == 0
+                })
+            });
     }
-    .map_err(|error| Error::Device(format!("{error:?}")))?;
+    if cooperative_f16 {
+        names.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+        names.push(ash::ext::subgroup_size_control::NAME.as_ptr());
+        enabled12.vulkan_memory_model = vk::TRUE;
+        // Existing WGSL atomics use Device scope even for non-cooperative shaders.
+        enabled12.vulkan_memory_model_device_scope = vk::TRUE;
+    }
+    let mut full_enabled =
+        vk::PhysicalDeviceSubgroupSizeControlFeatures::default().compute_full_subgroups(true);
+    let mut coop_enabled =
+        vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+    let mut info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queues)
+        .enabled_extension_names(&names)
+        .enabled_features(&core_features)
+        .push_next(&mut enabled11)
+        .push_next(&mut enabled12);
+    if cooperative_f16 {
+        info = info
+            .push_next(&mut coop_enabled)
+            .push_next(&mut full_enabled);
+    }
+    let device = unsafe { instance.create_device(physical, &info, None) }
+        .map_err(|error| Error::Device(format!("{error:?}")))?;
     let queue = unsafe { device.get_device_queue(family, 0) };
     let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
     let name = |value: &[std::ffi::c_char]| {
@@ -436,6 +499,8 @@ fn open_vulkan(preference: PowerPreference) -> Result<(Core, Capabilities)> {
         },
         timestamps: timestamp_bits != 0,
         fp16,
+        storage16,
+        cooperative_f16,
         subgroups: subgroup_ops.contains(vk::SubgroupFeatureFlags::BASIC),
     };
     let core = Core {

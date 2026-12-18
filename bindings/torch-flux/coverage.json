@@ -5,6 +5,7 @@
   "fallback": "strict",
   "dtype_sets": {
     "storage": ["f32", "f16", "bf16", "i32", "i64", "u32", "u8", "bool"],
+    "gemm": ["f32", "f16"],
     "f32": ["f32"]
   },
   "operators": [
@@ -16,7 +17,7 @@
     {"schema":"aten::lerp_.Scalar","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
     {"schema":"aten::addcmul_","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
     {"schema":"aten::addcdiv_","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
-    {"schema":"aten::bmm","mode":"native_gpu","dtype_set":"f32","layout":"rank three, nonnegative strides","backward":"tested first order","test":"test_bmm","performance_case":"bench_attention"},
+    {"schema":"aten::bmm","mode":"native_gpu","dtype_set":"gemm","layout":"rank three, nonnegative strides","backward":"tested first order","test":"test_bmm","performance_case":"bench_attention"},
     {"schema":"aten::_safe_softmax","mode":"native_gpu","dtype_set":"f32","layout":"last axis","backward":"tested first order through SDPA","test":"test_masks","performance_case":null},
     {"schema":"aten::zero_","mode":"native_gpu","dtype_set":"f32","layout":"full contiguous destination","backward":"unverified","test":"test_gradient_view_copy","performance_case":null},
     {"schema":"aten::native_layer_norm","mode":"native_gpu","dtype_set":"f32","layout":"trailing axes, fused full contiguous affine or device decomposition","backward":"tested first order","test":"test_layer_norm","performance_case":"bench_norm"},
@@ -58,8 +59,8 @@
     {"schema":"aten::cos","mode":"native_gpu","dtype_set":"f32","layout":"contiguous or nonnegative strides","backward":"unverified","test":"test_fp32_operators_with_broadcast_and_nan","performance_case":null},
     {"schema":"aten::sum","mode":"native_gpu","dtype_set":"f32","layout":"whole-tensor overload, contiguous or nonnegative strides","backward":"unverified","test":"test_multi_pass_and_strided","performance_case":null},
     {"schema":"aten::mean","mode":"native_gpu","dtype_set":"f32","layout":"whole-tensor overload, contiguous or nonnegative strides","backward":"unverified","test":"test_multi_pass_and_strided","performance_case":null},
-    {"schema":"aten::mm","mode":"native_gpu","dtype_set":"f32","layout":"rank two, contiguous or nonnegative strides","backward":"unverified","test":"test_register_tiling_edges","performance_case":"mm_{256,1024,2048}"},
-    {"schema":"aten::addmm","mode":"native_gpu","dtype_set":"f32","layout":"rank-two operands and broadcastable bias","backward":"unverified","test":"test_addmm_scalar_factors_and_ignored_bias","performance_case":null},
+    {"schema":"aten::mm","mode":"native_gpu","dtype_set":"gemm","layout":"rank two, contiguous or nonnegative strides","backward":"unverified","test":"test_register_tiling_edges","performance_case":"mm_{256,1024,2048}"},
+    {"schema":"aten::addmm","mode":"native_gpu","dtype_set":"gemm","layout":"rank-two operands and broadcastable bias","backward":"unverified","test":"test_addmm_scalar_factors_and_ignored_bias","performance_case":null},
     {"schema":"aten::gelu","mode":"native_gpu","dtype_set":"f32","layout":"contiguous or nonnegative strides, none/tanh","backward":"unverified","test":"test_matmul_and_gelu_match_cpu","performance_case":null},
     {"schema":"aten::_softmax","mode":"native_gpu","dtype_set":"f32","layout":"last axis, including scalar and strided inputs","backward":"tested first order","test":"test_strided_batched_odd_and_wide_rows","performance_case":null},
     {"schema":"aten::fill_.Scalar","mode":"native_gpu","dtype_set":"f32","layout":"contiguous whole storage","backward":"unverified","test":"test_matmul_and_gelu_match_cpu","performance_case":null}

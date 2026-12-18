@@ -1,0 +1,92 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifdef COOPERATIVE
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+layout(local_size_x=32) in;
+#ifdef BLOCK32
+const uint block=32;
+#else
+const uint block=16;
+#endif
+shared float tile[block*block];
+#else
+layout(local_size_x=8,local_size_y=8) in;
+shared float left_tile[64], right_tile[64];
+#endif
+layout(set=0,binding=0,std430) readonly buffer A { float16_t a[]; };
+layout(set=0,binding=1,std430) readonly buffer B { float16_t b[]; };
+layout(set=0,binding=2,std430) writeonly buffer C { float16_t out_data[]; };
+layout(set=0,binding=3,std430) readonly buffer D { float16_t bias[]; };
+layout(push_constant,std430) uniform Params {
+    uint m,k,n,transposed;
+    float alpha,beta;
+    uint offset,rs,cs;
+} p;
+
+void store_value(uint row,uint col,float value) {
+    float v = p.alpha * value;
+    if (p.beta != 0.0) v += p.beta * float(bias[p.offset + row*p.rs + col*p.cs]);
+    out_data[(gl_WorkGroupID.z*p.m + row)*p.n + col] = float16_t(v);
+}
+
+void main() {
+    uint abase = gl_WorkGroupID.z*p.m*p.k;
+    uint bbase = gl_WorkGroupID.z*p.k*p.n;
+#ifdef COOPERATIVE
+    uint r = gl_WorkGroupID.y*block, c = gl_WorkGroupID.x*block;
+    #define MAT_A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+    #define MAT_B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+    #define MAT_C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+    MAT_C accum = MAT_C(0.0);
+#ifdef BLOCK32
+    MAT_C tr = MAT_C(0.0), bl = MAT_C(0.0), br = MAT_C(0.0);
+#endif
+    for (uint base=0; base<p.k; base+=16) {
+        MAT_A lhs;
+        MAT_B rhs;
+        coopMatLoad(lhs,a,abase+r*p.k+base,p.k,gl_CooperativeMatrixLayoutRowMajor);
+        if (p.transposed!=0)
+            coopMatLoad(rhs,b,bbase+c*p.k+base,p.k,gl_CooperativeMatrixLayoutColumnMajor);
+        else
+            coopMatLoad(rhs,b,bbase+base*p.n+c,p.n,gl_CooperativeMatrixLayoutRowMajor);
+        accum=coopMatMulAdd(lhs,rhs,accum);
+#ifdef BLOCK32
+        MAT_A bottom;
+        MAT_B right;
+        coopMatLoad(bottom,a,abase+(r+16)*p.k+base,p.k,gl_CooperativeMatrixLayoutRowMajor);
+        if (p.transposed!=0)
+            coopMatLoad(right,b,bbase+(c+16)*p.k+base,p.k,gl_CooperativeMatrixLayoutColumnMajor);
+        else
+            coopMatLoad(right,b,bbase+base*p.n+c+16,p.n,gl_CooperativeMatrixLayoutRowMajor);
+        tr=coopMatMulAdd(lhs,right,tr);
+        bl=coopMatMulAdd(bottom,rhs,bl);
+        br=coopMatMulAdd(bottom,right,br);
+#endif
+    }
+    coopMatStore(accum,tile,0,block,gl_CooperativeMatrixLayoutRowMajor);
+#ifdef BLOCK32
+    coopMatStore(tr,tile,16,block,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(bl,tile,16*block,block,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(br,tile,16*block+16,block,gl_CooperativeMatrixLayoutRowMajor);
+#endif
+    barrier();
+    for (uint i=gl_LocalInvocationIndex;i<block*block;i+=32)
+        store_value(r+i/block,c+i%block,tile[i]);
+#else
+    uint r=gl_GlobalInvocationID.y, c=gl_GlobalInvocationID.x;
+    uint i=gl_LocalInvocationIndex, x=gl_LocalInvocationID.x, y=gl_LocalInvocationID.y;
+    float accum=0.0;
+    for (uint base=0;base<p.k;base+=8) {
+        left_tile[i] = r<p.m && base+x<p.k ? float(a[abase+r*p.k+base+x]) : 0.0;
+        uint index = p.transposed!=0 ? c*p.k+base+y : (base+y)*p.n+c;
+        right_tile[i] = c<p.n && base+y<p.k ? float(b[bbase+index]) : 0.0;
+        barrier();
+        for (uint j=0;j<8;j++) accum=fma(left_tile[y*8+j],right_tile[j*8+x],accum);
+        barrier();
+    }
+    if (r<p.m && c<p.n) store_value(r,c,accum);
+#endif
+}

@@ -10,6 +10,7 @@ use naga::{
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
+    native: bool,
     source: String,
     entry: String,
     constants: Vec<(String, u64)>,
@@ -104,11 +105,62 @@ impl Gpu {
             return Err(Error::Argument("duplicate WGSL override".into()));
         }
         let key = Key {
+            native: false,
             source: source.to_owned(),
             entry: entry.to_owned(),
             constants: overrides,
             explicit_bounds,
         };
+        self.cached_kernel(key, || {
+            self.compile(source, entry, constants, explicit_bounds)
+        })
+    }
+
+    // Only embed validated modules with known descriptor and push layouts.
+    pub(crate) fn half_kernel(&self, block: usize) -> Result<Kernel> {
+        let cooperative = block != 8;
+        let (name, bytes): (&str, &[u8]) = if block == 32 {
+            (
+                "half_blocked",
+                include_bytes!("../shaders/half_gemm_blocked.spv"),
+            )
+        } else if cooperative {
+            (
+                "half_coop",
+                include_bytes!("../shaders/half_gemm_cooperative.spv"),
+            )
+        } else {
+            (
+                "half_generic",
+                include_bytes!("../shaders/half_gemm_generic.spv"),
+            )
+        };
+        let key = Key {
+            native: true,
+            source: name.into(),
+            entry: "main".into(),
+            constants: Vec::new(),
+            explicit_bounds: true,
+        };
+        self.cached_kernel(key, || {
+            let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes))
+                .map_err(|e| Error::Validation(e.to_string()))?;
+            create_pipeline(
+                &self.0.core,
+                c"main",
+                &words,
+                vec![(0, 2), (1, 2), (2, 2), (3, 2)],
+                36,
+                cooperative,
+            )
+        })
+    }
+
+    fn cached_kernel(
+        &self,
+        key: Key,
+        compile: impl FnOnce() -> Result<Pipeline>,
+    ) -> Result<Kernel> {
         let mut cache = self.0.cache.lock().unwrap();
         let accesses = cache.hits + cache.misses + 1;
         if let Some((pipeline, age)) = cache.entries.get_mut(&key) {
@@ -121,7 +173,7 @@ impl Gpu {
             });
         }
         cache.misses += 1;
-        let pipeline = Arc::new(self.compile(source, entry, constants, explicit_bounds)?);
+        let pipeline = Arc::new(compile()?);
         if cache.capacity != 0 {
             if cache.entries.len() == cache.capacity {
                 let oldest = cache
@@ -326,7 +378,7 @@ impl Gpu {
         crate::spirv_compat::fix_atomic_ordering(&mut words);
         let name =
             CString::new(entry).map_err(|_| Error::Validation("invalid entry point".into()))?;
-        create_pipeline(core, name.as_c_str(), &words, bindings, push_bytes)
+        create_pipeline(core, name.as_c_str(), &words, bindings, push_bytes, false)
     }
 }
 
@@ -336,6 +388,7 @@ fn create_pipeline(
     words: &[u32],
     bindings: Vec<(u32, u64)>,
     push_bytes: u32,
+    full_subgroups: bool,
 ) -> Result<Pipeline> {
     let device = &core.device;
     let descriptors: Vec<_> = bindings
@@ -377,7 +430,13 @@ fn create_pipeline(
     let shader = unsafe {
         device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
     }?;
+    let flags = if full_subgroups {
+        vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
+    } else {
+        vk::PipelineShaderStageCreateFlags::empty()
+    };
     let stage = vk::PipelineShaderStageCreateInfo::default()
+        .flags(flags)
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(shader)
         .name(entry);
