@@ -156,9 +156,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
 
     /// Inclusive prefix sum of f32 elements, using an ordered batch of scan passes.
     pub fn prefix_sum(&self, input: &Buffer<f32>) -> Result<Buffer<f32>> {
+        self.segmented_scan(input, input.len(), 1)
+    }
+
+    pub(crate) fn segmented_scan(
+        &self,
+        input: &Buffer<f32>,
+        cols: usize,
+        inner: usize,
+    ) -> Result<Buffer<f32>> {
         self.same(&input.gpu, "scan input")?;
         let len = input.len();
-        if len <= 1 {
+        if len <= 1 || cols <= 1 {
             let out = self.allocate(len)?;
             self.copy_into(input, &out)?;
             return Ok(out);
@@ -172,21 +181,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
         let mut current = self.allocate(len)?;
         let mut batch = self.batch().push(
             self.dispatch(&tile)
+                .push_words(&[cols as u32, inner as u32])
                 .bind(0, input)
                 .bind(1, &current)
                 .workgroups(self.grid(len.div_ceil(width))?),
         );
-        if len > width {
+        if cols > width {
             let kernel = self.linear_kernel(include_str!("../shaders/scan.wgsl"))?;
             let grid = self.linear_grid(len)?;
             let mut next = self.allocate(len)?;
             let mut stride = width;
-            while stride < len {
+            while stride < cols {
                 batch = batch.push(
                     self.dispatch(&kernel)
                         .bind(0, &current)
                         .bind(1, &next)
-                        .push_words(&[stride as u32])
+                        .push_words(&[stride as u32, cols as u32, inner as u32])
                         .workgroups(grid),
                 );
                 std::mem::swap(&mut current, &mut next);

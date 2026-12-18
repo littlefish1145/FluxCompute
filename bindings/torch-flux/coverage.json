@@ -8,6 +8,8 @@
     "f32": ["f32"]
   },
   "operators": [
+    {"schema":"aten::cumsum","mode":"native_gpu","dtype_set":"f32","layout":"single axis, nonnegative strides","backward":"tested first order","test":"test_scan_gradient","performance_case":"bench_scan"},
+    {"schema":"aten::flip","mode":"native_gpu","dtype_set":"f32","layout":"up to 64 axes, nonnegative strides","backward":"unverified","test":"test_flip","performance_case":null},
     {"schema":"aten::mul_.Scalar","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
     {"schema":"aten::mul_.Tensor","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
     {"schema":"aten::add_.Scalar","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},

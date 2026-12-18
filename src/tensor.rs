@@ -837,6 +837,73 @@ impl TensorDesc {
         Ok(output)
     }
 
+    /// Inclusive scan over a single logical axis.
+    pub fn cumsum_f32(&self, axis: usize) -> Result<Self> {
+        if axis >= self.shape.len().max(1) {
+            return Err(argument("invalid scan axis"));
+        }
+        let input = self.packed_f32()?;
+        let (cols, inner) = if self.shape.is_empty() || self.numel == 0 {
+            (1, 1)
+        } else {
+            (self.shape[axis], element_count(&self.shape[axis + 1..])?)
+        };
+        let out = self.device().segmented_scan(&input, cols, inner)?;
+        Self::with_format(
+            StorageHandle::from_buffer(&out)?,
+            self.shape.clone(),
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )
+    }
+
+    /// Reverse selected dimensions, including the adjoint of an inclusive scan.
+    pub fn flip_f32(&self, mask: u64) -> Result<Self> {
+        let gpu = self.device();
+        let rank = self.shape.len();
+        if rank > 64 || (rank < 64 && mask >> rank != 0) {
+            return Err(argument("invalid flip axes"));
+        }
+        let mut input = self.packed_f32()?;
+        if input.is_empty() || mask == 0 {
+            return self.materialize();
+        }
+        let kernel = gpu.linear_kernel(
+            "@group(0) @binding(0) var<storage,read> x:array<u32>;
+            @group(0) @binding(1) var<storage,read_write> y:array<u32>;
+            var<push_constant> p:vec2<u32>;
+            fn compute_at(i:u32) {
+                if i>=arrayLength(&y) {return;}
+                let d=(i/p.y)%p.x;
+                y[i]=x[i-d*p.y+(p.x-1u-d)*p.y];
+            }",
+        )?;
+        let grid = gpu.linear_grid(self.numel)?;
+        let mut batch = gpu.batch();
+        for axis in 0..rank {
+            if mask & (1u64 << axis) == 0 {
+                continue;
+            }
+            let out = gpu.allocate(self.numel)?;
+            let inner = element_count(&self.shape[axis + 1..])?;
+            batch = batch.push(
+                gpu.dispatch(&kernel)
+                    .bind(0, &input)
+                    .bind(1, &out)
+                    .push_words(&[gpu_index(self.shape[axis])?, gpu_index(inner)?])
+                    .workgroups(grid),
+            );
+            input = out;
+        }
+        batch.submit()?;
+        Self::with_format(
+            StorageHandle::from_buffer(&input)?,
+            self.shape.clone(),
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )
+    }
+
     /// Sum all FP32 elements into a scalar on the same device.
     pub fn sum_f32(&self) -> Result<Self> {
         self.reduce_f32(Gpu::sum)

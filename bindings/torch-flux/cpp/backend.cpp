@@ -592,6 +592,29 @@ at::Tensor flux_softmax_backward(const at::Tensor& grad, const at::Tensor& out,
     return out * (grad - (grad * out).sum({dim}, true));
 }
 
+at::Tensor flux_cumsum(const at::Tensor& x, int64_t dim, std::optional<at::ScalarType> dtype) {
+    TORCH_CHECK_NOT_IMPLEMENTED(x.scalar_type() == at::kFloat && dtype.value_or(at::kFloat) == at::kFloat,
+                                "FluxCompute cumsum requires FP32");
+    auto input = describe(x);
+    FluxStorage* result = nullptr;
+    check(flux_scan_f32(&input, at::maybe_wrap_dim(dim, x.dim()), &result));
+    return from_storage(result, x.sizes(), at::kFloat);
+}
+
+at::Tensor flux_flip(const at::Tensor& x, at::IntArrayRef dims) {
+    TORCH_CHECK_NOT_IMPLEMENTED(x.dim() <= 64 && x.scalar_type() == at::kFloat, "flip requires FP32 rank <= 64");
+    uint64_t mask = 0;
+    for (auto d : dims) {
+        const auto bit = uint64_t{1} << at::maybe_wrap_dim(d, x.dim());
+        TORCH_CHECK(!(mask & bit), "repeated flip axis");
+        mask |= bit;
+    }
+    auto input = describe(x);
+    FluxStorage* result = nullptr;
+    check(flux_flip_f32(&input, x.dim() ? mask : 0, &result));
+    return from_storage(result, x.sizes(), at::kFloat);
+}
+
 at::Tensor safe_rows(const at::Tensor& x, int64_t dim, std::optional<at::ScalarType> dtype) {
     TORCH_CHECK_NOT_IMPLEMENTED(x.scalar_type() == at::kFloat && dtype.value_or(at::kFloat) == at::kFloat,
                                 "FluxCompute safe softmax requires FP32");
@@ -677,6 +700,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("native_layer_norm", TORCH_FN(flux_layer_norm));
     ops.impl("native_layer_norm_backward", TORCH_FN(flux_layer_norm_backward));
     ops.impl("_softmax_backward_data", TORCH_FN(flux_softmax_backward));
+    ops.impl("cumsum", TORCH_FN(flux_cumsum));
+    ops.impl("flip", TORCH_FN(flux_flip));
     ops.impl("_safe_softmax", TORCH_FN(safe_rows));
     ops.impl("_softmax", TORCH_FN(flux_softmax));
     ops.impl("zero_", TORCH_FN(flux_zero));

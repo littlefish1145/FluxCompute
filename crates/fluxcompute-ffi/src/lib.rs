@@ -526,6 +526,38 @@ pub unsafe extern "C" fn flux_affine_norm_f32(
 /// # Safety
 /// The input view and output pointer must be valid.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_scan_f32(
+    view: *const FluxView,
+    axis: u32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(view) }?.cumsum_f32(axis as usize)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The view and output pointer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_flip_f32(
+    view: *const FluxView,
+    mask: u64,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(view) }?.flip_f32(mask)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The view and output pointer must be valid.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_safe_softmax_f32(
     view: *const FluxView,
     dim: i64,
