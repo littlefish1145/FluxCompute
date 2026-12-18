@@ -21,6 +21,7 @@ pub(crate) struct Pipeline {
     pub raw: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     pub descriptors: vk::DescriptorSetLayout,
+    pub push_f32: bool,
     pub bindings: Vec<(u32, u64)>,
 }
 
@@ -151,6 +152,7 @@ impl Gpu {
         let caps = self.capabilities();
         let core = &self.0.core;
         let mut naga_caps = valid::Capabilities::default();
+        naga_caps.insert(valid::Capabilities::PUSH_CONSTANT);
         naga_caps.set(valid::Capabilities::SHADER_FLOAT16, caps.fp16);
         naga_caps.set(valid::Capabilities::SUBGROUP, caps.subgroups);
         let info = valid::Validator::new(valid::ValidationFlags::all(), naga_caps)
@@ -183,12 +185,24 @@ impl Gpu {
         )?;
         let mut bindings = Vec::new();
         let mut binding_map = spv::BindingMap::default();
+        let mut push_f32 = false;
         let mut shared_bytes = 0u64;
         for (handle, item) in module.global_variables.iter() {
             if info.get_entry_point(index)[handle].is_empty() {
                 continue;
             }
             let bytes = u64::from(module.types[item.ty].inner.size(module.to_ctx()));
+            if item.space == AddressSpace::PushConstant {
+                if push_f32
+                    || !matches!(
+                        module.types[item.ty].inner,
+                        naga::TypeInner::Scalar(naga::Scalar::F32)
+                    )
+                {
+                    return Err(Error::Validation("expected one f32 push constant".into()));
+                }
+                push_f32 = true;
+            }
             if item.space == AddressSpace::WorkGroup {
                 // Vulkan may pad each workgroup variable to its alignment.
                 shared_bytes += bytes.next_multiple_of(16);
@@ -315,7 +329,7 @@ impl Gpu {
         crate::spirv_compat::fix_atomic_ordering(&mut words);
         let name =
             CString::new(entry).map_err(|_| Error::Validation("invalid entry point".into()))?;
-        create_pipeline(core, name.as_c_str(), &words, bindings)
+        create_pipeline(core, name.as_c_str(), &words, bindings, push_f32)
     }
 }
 
@@ -324,6 +338,7 @@ fn create_pipeline(
     entry: &std::ffi::CStr,
     words: &[u32],
     bindings: Vec<(u32, u64)>,
+    push_f32: bool,
 ) -> Result<Pipeline> {
     let device = &core.device;
     let descriptors: Vec<_> = bindings
@@ -342,6 +357,7 @@ fn create_pipeline(
         layout: vk::PipelineLayout::null(),
         descriptors: vk::DescriptorSetLayout::null(),
         bindings,
+        push_f32,
     };
     pipeline.descriptors = unsafe {
         device.create_descriptor_set_layout(
@@ -350,9 +366,14 @@ fn create_pipeline(
         )
     }?;
     let layouts = [pipeline.descriptors];
+    let ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .size(4)];
     pipeline.layout = unsafe {
         device.create_pipeline_layout(
-            &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&layouts)
+                .push_constant_ranges(&ranges[..usize::from(push_f32)]),
             None,
         )
     }?;

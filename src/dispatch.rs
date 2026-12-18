@@ -219,6 +219,7 @@ pub struct Dispatch {
     kernel: Kernel,
     bindings: Vec<Binding>,
     groups: [u32; 3],
+    scalar: Option<f32>,
     error: Option<Error>,
 }
 
@@ -267,6 +268,7 @@ impl Gpu {
             kernel: kernel.clone(),
             bindings: Vec::new(),
             groups: [1, 1, 1],
+            scalar: None,
             error: self.same(&kernel.gpu, "kernel").err(),
         }
     }
@@ -540,6 +542,17 @@ impl Recorder {
                 );
             }
         }
+        if let Some(value) = dispatch.scalar {
+            unsafe {
+                device.cmd_push_constants(
+                    self.command,
+                    pipeline.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&value),
+                )
+            };
+        }
         let [x, y, z] = dispatch.groups;
         if let Some(timing) = &self.timing {
             timing.write(self.command, index * 2, vk::PipelineStageFlags::TOP_OF_PIPE);
@@ -564,6 +577,12 @@ impl Recorder {
 }
 
 impl Dispatch {
+    /// Provide the single WGSL f32 push constant without specializing the pipeline.
+    pub fn push_f32(mut self, value: f32) -> Self {
+        self.scalar = Some(value);
+        self
+    }
+
     pub(crate) fn bind_if_used<T: Pod>(self, id: u32, buffer: &Buffer<T>) -> Self {
         if self
             .kernel
@@ -691,6 +710,11 @@ impl Batch {
                 return Err(error);
             }
             gpu.same(&command.gpu, "dispatch")?;
+            if command.kernel.pipeline.push_f32 != command.scalar.is_some() {
+                return Err(Error::Argument(
+                    "dispatch f32 push constant does not match kernel".into(),
+                ));
+            }
             for (count, max) in command.groups.into_iter().zip(gpu.0.core.grid_limits) {
                 limit("workgroups per dimension", count.into(), max.into())?;
             }

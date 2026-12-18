@@ -454,23 +454,31 @@ impl TensorDesc {
 
     pub fn binary_scalar_f32(&self, value: f32, op: BinaryOp) -> Result<Self> {
         let input = self.packed_f32()?;
-        if !input.is_empty() && input.len().is_multiple_of(4) {
+        if !input.is_empty() {
+            let (ty, lanes) = if input.len().is_multiple_of(4) {
+                ("vec4<f32>", 4)
+            } else {
+                ("f32", 1)
+            };
             let gpu = self.device();
             let output: Buffer<f32> = gpu.allocate(input.len())?;
             let width = gpu.max_linear_width().min(128);
             let kernel = gpu.kernel_with(
-                include_str!("../shaders/tensor_scalar.wgsl"),
+                &format!(
+                    "alias Value = {ty};\n{}",
+                    include_str!("../shaders/tensor_scalar.wgsl")
+                ),
                 "main",
                 &[
                     ("workgroup_width", width.into()),
-                    ("scalar_bits", value.to_bits().into()),
                     ("operation", op.shader_code().into()),
                 ],
             )?;
             gpu.dispatch(&kernel)
                 .bind(0, &input)
                 .bind(1, &output)
-                .workgroups(gpu.grid((input.len() / 4).div_ceil(width as usize))?)
+                .push_f32(value)
+                .workgroups(gpu.grid((input.len() / lanes).div_ceil(width as usize))?)
                 .submit()?;
             return Self::with_format(
                 StorageHandle::from_buffer(&output)?,

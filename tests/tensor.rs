@@ -143,3 +143,38 @@ fn reduce_view_axes_in_one_dispatch() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn dynamic_scalar_reuses_pipeline() -> Result<()> {
+    let Some(gpu) = gpu()? else { return Ok(()) };
+    let buf = gpu.upload(&[1.0f32; 16])?;
+    let t = TensorDesc::with_format(
+        StorageHandle::from_buffer(&buf)?,
+        vec![16],
+        DType::F32,
+        MemoryFormat::Contiguous,
+    )?;
+    for v in [0.25, -3.0, 7.5] {
+        let out = t.binary_scalar_f32(v, fluxcompute::BinaryOp::Mul)?;
+        assert_eq!(
+            out.storage().read_bytes()?,
+            bytemuck::cast_slice::<f32, u8>(&[v; 16])
+        );
+    }
+    assert_eq!(gpu.stats().pipeline_misses, 1);
+    let kernel = gpu.kernel_with(
+        "var<push_constant> x:f32;
+        @group(0) @binding(0) var<storage,read_write> y:array<f32>;
+        @compute @workgroup_size(1) fn main(){y[0]=x;}",
+        "main",
+        &[],
+    )?;
+    assert!(gpu.dispatch(&kernel).bind(0, &buf).submit().is_err());
+    let replay = gpu
+        .batch()
+        .push(gpu.dispatch(&kernel).push_f32(42.).bind(0, &buf))
+        .compile()?;
+    replay.launch()?;
+    assert_eq!(buf.to_vec()?[0], 42.);
+    Ok(())
+}

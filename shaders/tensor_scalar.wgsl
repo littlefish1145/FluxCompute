@@ -1,8 +1,8 @@
-@group(0) @binding(0) var<storage, read> source: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> destination: array<vec4<f32>>;
+@group(0) @binding(0) var<storage, read> source: array<Value>;
+@group(0) @binding(1) var<storage, read_write> destination: array<Value>;
 
 override workgroup_width: u32;
-override scalar_bits: u32;
+var<push_constant> scalar: f32;
 override operation: u32;
 
 @compute @workgroup_size(workgroup_width)
@@ -13,7 +13,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
     }
 
     let lhs = source[i];
-    let rhs = vec4<f32>(bitcast<f32>(scalar_bits));
+    let rhs = Value(scalar);
     switch operation {
         case 0u: { destination[i] = lhs + rhs; }
         case 1u: { destination[i] = lhs - rhs; }
