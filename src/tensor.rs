@@ -1165,16 +1165,28 @@ impl TensorDesc {
         )
     }
 
-    fn row_kernel(&self, cols: usize, body: &str) -> Result<crate::Kernel> {
+    fn row_schedule(&self, cols: u32) -> Result<(u32, u32, [u32; 3])> {
         let gpu = self.device();
         let max = 1u32 << gpu.max_linear_width().min(256).ilog2();
-        let cols = gpu_index(cols)?;
         let lanes = cols.min(max).next_power_of_two();
-        gpu.kernel_with(
+        let rows = self.numel / cols as usize;
+        let width = if rows >= 128 {
+            lanes.max(max.min(128))
+        } else {
+            lanes
+        };
+        let grid = gpu.grid(rows.div_ceil((width / lanes) as usize))?;
+        Ok((lanes, width, grid))
+    }
+
+    fn row_kernel(&self, cols: usize, body: &str) -> Result<(crate::Kernel, [u32; 3])> {
+        let (lanes, width, grid) = self.row_schedule(gpu_index(cols)?)?;
+        let kernel = self.device().kernel_with(
             &format!("{}\n{body}", include_str!("../shaders/row_map_reduce.wgsl")),
             "main",
-            &[("lanes", lanes.into())],
-        )
+            &[("lanes", lanes.into()), ("width", width.into())],
+        )?;
+        Ok((kernel, grid))
     }
 
     /// Fused last-axis softmax VJP for nonempty rows.
@@ -1188,7 +1200,7 @@ impl TensorDesc {
         let g = grad.packed_f32()?;
         let gpu = self.device();
         let out: Buffer<f32> = gpu.allocate(self.numel)?;
-        let kernel = self.row_kernel(
+        let (kernel, grid) = self.row_kernel(
             cols,
             r#"
             @group(0) @binding(0) var<storage,read> y:array<f32>;
@@ -1204,7 +1216,7 @@ impl TensorDesc {
             .bind(0, &y)
             .bind(1, &g)
             .bind(2, &out)
-            .workgroups(gpu.grid(self.numel / cols)?)
+            .workgroups(grid)
             .submit()?;
         StorageHandle::from_buffer(&out)
     }
@@ -1258,7 +1270,7 @@ impl TensorDesc {
                     sq+=d*d;
                 }
                 let inv=1.0/sqrt(row_sum(lane,sq)/f32(cols)+bitcast<f32>(EPS_BITS));
-                if lane==0u { means[row]=m; invs[row]=inv; }
+                if lane==0u && row<arrayLength(&means) { means[row]=m; invs[row]=inv; }
                 return vec2<f32>(m,inv);
             }
             fn transform(i:u32,j:u32,s:vec2<f32>)->f32 {
@@ -1266,7 +1278,7 @@ impl TensorDesc {
             }
         "#
         .replace("EPS_BITS", &format!("{}u", eps.to_bits()));
-        let kernel = self.row_kernel(cols, &body)?;
+        let (kernel, grid) = self.row_kernel(cols, &body)?;
         gpu.dispatch(&kernel)
             .push_words(&[gpu_index(cols)?])
             .bind(0, &x)
@@ -1275,7 +1287,7 @@ impl TensorDesc {
             .bind(3, &out)
             .bind(4, &mean)
             .bind(5, &inv)
-            .workgroups(gpu.grid(rows)?)
+            .workgroups(grid)
             .submit()?;
         Ok([
             StorageHandle::from_buffer(&out)?,
@@ -1301,13 +1313,13 @@ impl TensorDesc {
         let result: Buffer<f32> = gpu.allocate(self.numel)?;
         if self.numel != 0 {
             let columns = gpu_index(self.shape.last().copied().unwrap_or(1))?;
-            let max_lanes = 1u32 << gpu.max_linear_width().min(256).ilog2();
-            let lanes = columns.min(max_lanes).next_power_of_two();
+            let (lanes, width, grid) = self.row_schedule(columns)?;
             let kernel = gpu.kernel_with(
                 include_str!("../shaders/tensor_softmax.wgsl"),
                 "main",
                 &[
                     ("lanes", lanes.into()),
+                    ("width", width.into()),
                     ("safe_rows", u32::from(safe).into()),
                 ],
             )?;
@@ -1315,7 +1327,7 @@ impl TensorDesc {
                 .push_words(&[columns])
                 .bind(0, &input)
                 .bind(1, &result)
-                .workgroups(gpu.grid(self.numel / columns as usize)?)
+                .workgroups(grid)
                 .submit()?;
         }
 

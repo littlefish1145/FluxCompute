@@ -55,7 +55,7 @@ class Normalization(unittest.TestCase):
         torch.testing.assert_close(train("flux"), train("cpu"), atol=2e-6, rtol=2e-5)
 
     def test_fused_rows(self):
-        for shape in [(7, 1), (11, 3, 17), (9, 1025)]:
+        for shape in [(7, 1), (11, 3, 17), (9, 1025), (131, 1), (131, 13), (133, 31), (135, 63)]:
             x = torch.randn(shape)
             g = torch.randn(shape)
             w, b = torch.randn(shape[1:]), torch.randn(shape[1:])
@@ -74,3 +74,14 @@ class Normalization(unittest.TestCase):
                     self.assertEqual(torch_flux.memory_stats()["dispatches"] - start, 1)
                 return [t.detach().cpu() for t in (y, m, r, *grads, dx)]
             torch.testing.assert_close(run("flux"), run("cpu"), rtol=1e-4, atol=1e-4)
+
+    def test_short_rows_do_not_share_state(self):
+        x = torch.randn(131, 13)
+        x[1].fill_(-torch.inf)
+        x[2, 0] = torch.inf
+        x[4, 2] = torch.nan
+        x[-1, 3] = 1e20
+        for op in [torch.softmax, torch.ops.aten._safe_softmax.default]:
+            expected = op(x, -1)
+            actual = op(x.to("flux"), -1)
+            torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)

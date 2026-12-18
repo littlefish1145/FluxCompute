@@ -3,6 +3,7 @@
 
 override safe_rows: u32 = 0u;
 override lanes: u32;
+override width: u32;
 var<push_constant> columns: u32;
 var<workgroup> scratch: array<u32, 256>;
 
@@ -16,54 +17,59 @@ fn ordered_value(value: f32) -> u32 {
     return select(bits ^ 0x80000000u, ~bits, (bits & 0x80000000u) != 0u);
 }
 
-@compute @workgroup_size(lanes)
+@compute @workgroup_size(width)
 fn main(
-    @builtin(local_invocation_index) lane: u32,
+    @builtin(local_invocation_index) tid: u32,
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let row = group.x + group.y * grid.x;
-    if row >= arrayLength(&input) / columns {
-        return;
-    }
-    let base = row * columns;
+    let lane = tid % lanes;
+    let row = (group.x + group.y * grid.x) * (width / lanes) + tid / lanes;
+    let rows = arrayLength(&input) / columns;
+    let base = min(row, rows - 1u) * columns;
+    let slot = tid - lane;
     var peak = 0x007fffffu;
     for (var col = lane; col < columns; col += lanes) {
         peak = max(peak, ordered_value(input[base + col]));
     }
-    scratch[lane] = peak;
+    scratch[tid] = peak;
     workgroupBarrier();
     for (var span = lanes / 2u; span > 0u; span /= 2u) {
         if lane < span {
-            scratch[lane] = max(scratch[lane], scratch[lane + span]);
+            scratch[tid] = max(scratch[tid], scratch[tid + span]);
         }
         workgroupBarrier();
     }
 
-    peak = scratch[0];
+    peak = scratch[slot];
     workgroupBarrier();
     let bits = select(~peak, peak ^ 0x80000000u, (peak & 0x80000000u) != 0u);
     let valid = (bits & 0x7fffffffu) < 0x7f800000u;
     let shift = bitcast<f32>(bits);
     var total = 0.0;
+    var first = 0.0;
     if valid {
         for (var col = lane; col < columns; col += lanes) {
-            total += exp(input[base + col] - shift);
+            let e = exp(input[base + col] - shift);
+            if col == lane { first = e; }
+            total += e;
         }
     }
-    scratch[lane] = bitcast<u32>(total);
+    scratch[tid] = bitcast<u32>(total);
     workgroupBarrier();
     for (var span = lanes / 2u; span > 0u; span /= 2u) {
         if lane < span {
-            let pair = bitcast<f32>(scratch[lane]) + bitcast<f32>(scratch[lane + span]);
-            scratch[lane] = bitcast<u32>(pair);
+            let pair = bitcast<f32>(scratch[tid]) + bitcast<f32>(scratch[tid + span]);
+            scratch[tid] = bitcast<u32>(pair);
         }
         workgroupBarrier();
     }
 
+    if row >= rows { return; }
     if valid {
-        let inverse_total = 1.0 / bitcast<f32>(scratch[0]);
-        for (var col = lane; col < columns; col += lanes) {
+        let inverse_total = 1.0 / bitcast<f32>(scratch[slot]);
+        if lane < columns { output[base + lane] = first * inverse_total; }
+        for (var col = lane + lanes; col < columns; col += lanes) {
             output[base + col] = exp(input[base + col] - shift) * inverse_total;
         }
     } else {
