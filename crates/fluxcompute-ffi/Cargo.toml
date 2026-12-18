@@ -1,0 +1,13 @@
+[package]
+name = "fluxcompute-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+fluxcompute = { path = "../.." }

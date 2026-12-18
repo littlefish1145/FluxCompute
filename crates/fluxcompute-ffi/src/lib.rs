@@ -1,0 +1,455 @@
+use std::{
+    cell::RefCell,
+    ffi::{CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
+    slice,
+    sync::Mutex,
+};
+
+use fluxcompute::{BinaryOp, DType, Error, Gpu, Result, StorageHandle, TensorDesc, UnaryOp};
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+static DEVICE: Mutex<Option<Gpu>> = Mutex::new(None);
+
+#[repr(C)]
+pub struct FluxView {
+    storage: *const StorageHandle,
+    sizes: *const i64,
+    strides: *const i64,
+    rank: usize,
+    storage_offset: i64,
+    dtype: u32,
+}
+
+#[repr(C)]
+pub struct FluxStats {
+    allocated_bytes: u64,
+    reserved_bytes: u64,
+    dispatches: u64,
+    submissions: u64,
+}
+
+fn device() -> Result<Gpu> {
+    let mut device = DEVICE.lock().map_err(|_| invalid("device lock poisoned"))?;
+    if let Some(gpu) = &*device {
+        return Ok(gpu.clone());
+    }
+    let gpu = Gpu::auto()?;
+    *device = Some(gpu.clone());
+    Ok(gpu)
+}
+
+fn invalid(message: &str) -> Error {
+    Error::Argument(message.into())
+}
+
+fn binary_op(op: u32) -> Result<BinaryOp> {
+    match op {
+        0 => Ok(BinaryOp::Add),
+        1 => Ok(BinaryOp::Sub),
+        2 => Ok(BinaryOp::Mul),
+        3 => Ok(BinaryOp::Div),
+        _ => Err(invalid("unknown binary operator")),
+    }
+}
+
+fn unary_op(op: u32) -> Result<UnaryOp> {
+    match op {
+        0 => Ok(UnaryOp::Relu),
+        1 => Ok(UnaryOp::Sigmoid),
+        2 => Ok(UnaryOp::Exp),
+        3 => Ok(UnaryOp::Log),
+        4 => Ok(UnaryOp::Sqrt),
+        5 => Ok(UnaryOp::Sin),
+        6 => Ok(UnaryOp::Cos),
+        _ => Err(invalid("unknown unary operator")),
+    }
+}
+
+fn boundary(op: impl FnOnce() -> Result<()>) -> i32 {
+    let message = match catch_unwind(AssertUnwindSafe(op)) {
+        Ok(Ok(())) => return 0,
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => "Rust panic during FluxCompute operation".into(),
+    };
+    LAST_ERROR.with(|error| {
+        *error.borrow_mut() = CString::new(message.replace('\0', "�")).unwrap_or_default();
+    });
+    -1
+}
+
+unsafe fn input_slice<'a, T>(data: *const T, len: usize) -> Result<&'a [T]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if data.is_null() || len > isize::MAX as usize / size_of::<T>() {
+        return Err(invalid("invalid input buffer"));
+    }
+    Ok(unsafe { slice::from_raw_parts(data, len) })
+}
+
+unsafe fn output<'a, T>(data: *mut T) -> Result<&'a mut T> {
+    unsafe { data.as_mut() }.ok_or_else(|| invalid("missing output pointer"))
+}
+
+unsafe fn descriptor(view: *const FluxView) -> Result<TensorDesc> {
+    let view = unsafe { view.as_ref() }.ok_or_else(|| invalid("missing tensor descriptor"))?;
+    let storage = unsafe { view.storage.as_ref() }.ok_or_else(|| invalid("missing storage"))?;
+    let dtype = match view.dtype {
+        0 => DType::F32,
+        1 => DType::F16,
+        2 => DType::BF16,
+        3 => DType::I32,
+        4 => DType::I64,
+        5 => DType::U32,
+        6 => DType::U8,
+        7 => DType::Bool,
+        _ => return Err(invalid("unknown tensor dtype")),
+    };
+    let to_usize = |value| {
+        usize::try_from(value).map_err(|_| invalid("invalid tensor size, stride, or offset"))
+    };
+    let sizes = unsafe { input_slice(view.sizes, view.rank) }?;
+    let strides = unsafe { input_slice(view.strides, view.rank) }?;
+    TensorDesc::new(
+        storage.clone(),
+        sizes.iter().copied().map(to_usize).collect::<Result<_>>()?,
+        strides
+            .iter()
+            .copied()
+            .map(to_usize)
+            .collect::<Result<_>>()?,
+        to_usize(view.storage_offset)?,
+        dtype,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn flux_last_error() -> *const c_char {
+    LAST_ERROR.with(|error| error.borrow().as_ptr())
+}
+
+/// # Safety
+/// `out` must point to a writable storage pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_storage_alloc(len: usize, out: *mut *mut StorageHandle) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        *out = Box::into_raw(Box::new(device()?.zeroed_storage(len)?));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `storage` must be null or a unique owned pointer returned by this ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_storage_free(storage: *mut StorageHandle) {
+    if !storage.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(storage) })));
+    }
+}
+
+/// # Safety
+/// The storage and host memory must be valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_storage_write(
+    storage: *const StorageHandle,
+    bytes: *const u8,
+    len: usize,
+) -> i32 {
+    boundary(|| {
+        let storage = unsafe { storage.as_ref() }.ok_or_else(|| invalid("missing storage"))?;
+        storage.write_bytes(unsafe { input_slice(bytes, len) }?)
+    })
+}
+
+/// # Safety
+/// The view, metadata buffers and storage must be valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_view_check(view: *const FluxView) -> i32 {
+    boundary(|| unsafe { descriptor(view) }.map(|_| ()))
+}
+
+/// # Safety
+/// The view must be valid. A nonempty output must be writable and not alias Rust storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_view_read(view: *const FluxView, bytes: *mut u8, len: usize) -> i32 {
+    boundary(|| {
+        let view = unsafe { descriptor(view) }?;
+        if view.numel().checked_mul(view.dtype().bytes()) != Some(len) {
+            return Err(invalid("destination size does not match tensor view"));
+        }
+        if len != 0 {
+            if bytes.is_null() || len > isize::MAX as usize {
+                return Err(invalid("invalid host destination"));
+            }
+            let readback = view.read_bytes()?;
+            unsafe { bytes.copy_from_nonoverlapping(readback.as_ptr(), len) };
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Both storage handles and the view metadata must remain live during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_view_copy(view: *const FluxView, dst: *const StorageHandle) -> i32 {
+    boundary(|| {
+        let source = unsafe { descriptor(view) }?;
+        let dst = unsafe { dst.as_ref() }.ok_or_else(|| invalid("missing destination storage"))?;
+        source.copy_to_storage(dst)
+    })
+}
+
+/// # Safety
+/// The view must be valid and `out` must point to a writable storage pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_add_scalar_f32(
+    view: *const FluxView,
+    value: f32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(view) }?.add_scalar_f32(value)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Both storage handles must remain valid during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_storage_copy_prefix(
+    src: *const StorageHandle,
+    dst: *const StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let src = unsafe { src.as_ref() }.ok_or_else(|| invalid("missing source storage"))?;
+        let dst = unsafe { dst.as_ref() }.ok_or_else(|| invalid("missing destination storage"))?;
+        src.copy_prefix_into(dst)
+    })
+}
+
+/// # Safety
+/// The view, metadata and referenced storage must remain valid during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_fill_f32(view: *const FluxView, value: f32) -> i32 {
+    boundary(|| unsafe { descriptor(view) }?.fill_f32(value))
+}
+
+/// # Safety
+/// The input views must be valid and `out` must point to a writable storage pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_mm_f32(
+    left: *const FluxView,
+    right: *const FluxView,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let left = unsafe { descriptor(left) }?;
+        let right = unsafe { descriptor(right) }?;
+        let result = left.mm_f32(&right)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// All views and the output pointer must remain valid during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_addmm_f32(
+    bias: *const FluxView,
+    left: *const FluxView,
+    right: *const FluxView,
+    alpha: f32,
+    beta: f32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let bias = unsafe { descriptor(bias) }?;
+        let left = unsafe { descriptor(left) }?;
+        let right = unsafe { descriptor(right) }?;
+        let result = bias.addmm_f32(&left, &right, alpha, beta)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Both views and both output pointers must remain valid during this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_mm_profiled_f32(
+    left: *const FluxView,
+    right: *const FluxView,
+    out: *mut *mut StorageHandle,
+    gpu_ns: *mut i64,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let gpu_ns = unsafe { output(gpu_ns) }?;
+        let left = unsafe { descriptor(left) }?;
+        let right = unsafe { descriptor(right) }?;
+        let (result, profile) = left.mm_f32_profiled(&right)?;
+        *gpu_ns = profile
+            .gpu_passes
+            .and_then(|passes| {
+                let total: u128 = passes.iter().map(|pass| pass.as_nanos()).sum();
+                i64::try_from(total).ok()
+            })
+            .unwrap_or(-1);
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Both views and the output pointer must remain valid during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_binary_f32(
+    op: u32,
+    left: *const FluxView,
+    right: *const FluxView,
+    alpha: f32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let left = unsafe { descriptor(left) }?;
+        let right = unsafe { descriptor(right) }?;
+        let result = left.binary_f32(&right, binary_op(op)?, alpha)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The view and output pointer must remain valid during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_binary_scalar_f32(
+    op: u32,
+    view: *const FluxView,
+    scalar: f32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(view) }?.binary_scalar_f32(scalar, binary_op(op)?)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The view and output pointer must remain valid during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_unary_f32(
+    op: u32,
+    view: *const FluxView,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(view) }?.unary_f32(unary_op(op)?)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The view and output pointer must remain valid during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_reduce_f32(
+    op: u32,
+    view: *const FluxView,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let input = unsafe { descriptor(view) }?;
+        let result = match op {
+            0 => input.sum_f32()?,
+            1 => input.mean_f32()?,
+            _ => return Err(invalid("unknown reduction operator")),
+        };
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The input view must be valid and `out` must point to a writable storage pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_softmax_f32(
+    view: *const FluxView,
+    dim: i64,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(view) }?.softmax_f32(dim)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The input view must be valid and `out` must point to a writable storage pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_gelu_f32(
+    view: *const FluxView,
+    approximate_tanh: u32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(view) }?.gelu_f32(approximate_tanh != 0)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn flux_device_available() -> i32 {
+    boundary(|| {
+        if flux_device_initialized() != 0 {
+            Ok(())
+        } else {
+            Gpu::probe()
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn flux_device_initialized() -> i32 {
+    i32::from(DEVICE.lock().is_ok_and(|device| device.is_some()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn flux_device_synchronize() -> i32 {
+    boundary(|| device()?.synchronize())
+}
+
+/// # Safety
+/// `out` must reference a writable FluxStats structure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_device_stats(out: *mut FluxStats) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let device = device()?;
+        let storage = device.storage_stats();
+        let stats = device.stats();
+        *out = FluxStats {
+            allocated_bytes: storage.allocated_bytes,
+            reserved_bytes: storage.reserved_bytes,
+            dispatches: stats.dispatches,
+            submissions: stats.submissions,
+        };
+        Ok(())
+    })
+}

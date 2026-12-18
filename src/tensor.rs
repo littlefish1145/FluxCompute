@@ -1,0 +1,939 @@
+use std::sync::Arc;
+use std::{fmt::Write, ops::Range};
+
+use crate::{Buffer, Error, Expr, Gpu, Profile, Result};
+
+/// Storage encodings. An encoding can be copied without enabling its arithmetic feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    I32,
+    I64,
+    U32,
+    U8,
+    Bool,
+}
+
+impl DType {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::U8 | Self::Bool => 1,
+            Self::F16 | Self::BF16 => 2,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::I64 => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryFormat {
+    Contiguous,
+    /// NCHW or NCDHW logical shape with the channel axis stored innermost.
+    ChannelsLast,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl BinaryOp {
+    fn shader_code(self) -> u32 {
+        match self {
+            Self::Add => 0,
+            Self::Sub => 1,
+            Self::Mul => 2,
+            Self::Div => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Relu,
+    Sigmoid,
+    Exp,
+    Log,
+    Sqrt,
+    Sin,
+    Cos,
+}
+
+/// Shared Vulkan storage with a logical byte length independent of tensor views.
+#[derive(Clone)]
+pub struct StorageHandle(Arc<Buffer<u8>>);
+
+impl StorageHandle {
+    /// Share a legacy Buffer allocation as byte storage without transferring any data.
+    pub fn from_buffer<T: bytemuck::Pod>(buffer: &Buffer<T>) -> Result<Self> {
+        Ok(Self(Arc::new(buffer.reinterpret(buffer.bytes as usize)?)))
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn device(&self) -> &Gpu {
+        self.0.gpu()
+    }
+
+    pub fn shares_allocation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || matches!((&self.0.raw, &other.0.raw), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
+    /// Copy the logical contents into the start of a larger allocation on the same device.
+    pub fn copy_prefix_into(&self, dest: &Self) -> Result<()> {
+        self.device().same(dest.device(), "storage destination")?;
+        if self.len_bytes() > dest.len_bytes() {
+            return Err(argument("source storage exceeds destination"));
+        }
+        if !self.shares_allocation(dest)
+            && let (Some(source), Some(target)) = (&self.0.raw, &dest.0.raw)
+        {
+            let gpu = self.device();
+            let mut recorder = gpu.recorder(0, 0)?;
+            recorder.copy(source.raw(), target.raw(), self.0.bytes);
+            recorder.storage.extend([source.clone(), target.clone()]);
+            gpu.submit_recorded(recorder, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Replace the logical byte contents with an explicit host upload.
+    pub fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.len_bytes() {
+            return Err(argument("upload size does not match tensor storage"));
+        }
+        self.device().upload_into(&self.0, bytes)
+    }
+
+    /// Explicitly download the entire storage allocation's logical bytes.
+    pub fn read_bytes(&self) -> Result<Vec<u8>> {
+        self.0.read()
+    }
+}
+
+impl Gpu {
+    pub fn upload_storage(&self, bytes: &[u8]) -> Result<StorageHandle> {
+        Ok(StorageHandle(Arc::new(self.upload(bytes)?)))
+    }
+
+    pub fn zeroed_storage(&self, len_bytes: usize) -> Result<StorageHandle> {
+        Ok(StorageHandle(Arc::new(self.alloc(len_bytes)?)))
+    }
+}
+
+/// Checked tensor metadata. Strides and storage offsets are in elements of the tensor dtype.
+/// Tensor metadata may describe overlapping elements, including stride-zero broadcast views.
+#[derive(Clone)]
+pub struct TensorDesc {
+    storage: StorageHandle,
+    shape: Vec<usize>,
+    strides: Vec<usize>,
+    storage_offset: usize,
+    dtype: DType,
+    numel: usize,
+    byte_span: Range<usize>,
+}
+
+impl TensorDesc {
+    pub fn new(
+        storage: StorageHandle,
+        shape: Vec<usize>,
+        strides: Vec<usize>,
+        storage_offset: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        if shape.len() != strides.len() {
+            return Err(argument("tensor shape and strides must have the same rank"));
+        }
+        let numel = element_count(&shape)?;
+        let start = storage_offset
+            .checked_mul(dtype.bytes())
+            .ok_or_else(overflow)?;
+        let end = if numel == 0 {
+            start
+        } else {
+            let last = shape
+                .iter()
+                .zip(&strides)
+                .try_fold(storage_offset, |offset, (&size, &stride)| {
+                    (size - 1).checked_mul(stride)?.checked_add(offset)
+                })
+                .ok_or_else(overflow)?;
+            let end = last
+                .checked_add(1)
+                .and_then(|elements| elements.checked_mul(dtype.bytes()))
+                .ok_or_else(overflow)?;
+            if end > storage.len_bytes() {
+                return Err(argument("tensor addresses exceed storage bounds"));
+            }
+            end
+        };
+        Ok(Self {
+            storage,
+            shape,
+            strides,
+            storage_offset,
+            dtype,
+            numel,
+            byte_span: start..end,
+        })
+    }
+
+    pub fn with_format(
+        storage: StorageHandle,
+        shape: Vec<usize>,
+        dtype: DType,
+        format: MemoryFormat,
+    ) -> Result<Self> {
+        let strides = dense_strides(&shape, format)?;
+        Self::new(storage, shape, strides, 0, dtype)
+    }
+
+    pub fn storage(&self) -> &StorageHandle {
+        &self.storage
+    }
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+    pub fn strides(&self) -> &[usize] {
+        &self.strides
+    }
+    pub fn storage_offset(&self) -> usize {
+        self.storage_offset
+    }
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+    pub fn device(&self) -> &Gpu {
+        self.storage.device()
+    }
+    pub fn numel(&self) -> usize {
+        self.numel
+    }
+
+    /// Test whether byte spans on the same allocation intersect.
+    /// Gaps in strided views can give conservative positives.
+    pub fn may_overlap(&self, other: &Self) -> bool {
+        !self.byte_span.is_empty()
+            && !other.byte_span.is_empty()
+            && self.storage.shares_allocation(&other.storage)
+            && self.byte_span.start < other.byte_span.end
+            && other.byte_span.start < self.byte_span.end
+    }
+
+    pub fn is_contiguous(&self, format: MemoryFormat) -> bool {
+        let Ok(expected) = dense_strides(&self.shape, format) else {
+            return false;
+        };
+        (self.numel == 0 && format == MemoryFormat::Contiguous)
+            || self
+                .shape
+                .iter()
+                .zip(&self.strides)
+                .zip(expected)
+                .all(|((&size, &actual), stride)| size == 1 || actual == stride)
+    }
+
+    pub fn as_strided(
+        &self,
+        shape: Vec<usize>,
+        strides: Vec<usize>,
+        storage_offset: usize,
+    ) -> Result<Self> {
+        Self::new(
+            self.storage.clone(),
+            shape,
+            strides,
+            storage_offset,
+            self.dtype,
+        )
+    }
+
+    pub fn permute(&self, axes: &[usize]) -> Result<Self> {
+        if axes.len() != self.shape.len() {
+            return Err(argument("permutation must contain every tensor axis"));
+        }
+        let mut seen = vec![false; axes.len()];
+        let mut shape = Vec::with_capacity(axes.len());
+        let mut strides = Vec::with_capacity(axes.len());
+        for &axis in axes {
+            let Some(seen) = seen.get_mut(axis) else {
+                return Err(argument("permutation axis is out of range"));
+            };
+            if std::mem::replace(seen, true) {
+                return Err(argument("permutation repeats an axis"));
+            }
+            shape.push(self.shape[axis]);
+            strides.push(self.strides[axis]);
+        }
+        self.as_strided(shape, strides, self.storage_offset)
+    }
+
+    pub fn transpose(&self, first: usize, second: usize) -> Result<Self> {
+        let mut axes: Vec<_> = (0..self.shape.len()).collect();
+        if first >= axes.len() || second >= axes.len() {
+            return Err(argument("transpose axis is out of range"));
+        }
+        axes.swap(first, second);
+        self.permute(&axes)
+    }
+
+    /// Create a positive-step slice using a half-open range.
+    pub fn slice(&self, axis: usize, range: Range<usize>, step: usize) -> Result<Self> {
+        let Some(&size) = self.shape.get(axis) else {
+            return Err(argument("slice axis is out of range"));
+        };
+        if step == 0 || range.start > range.end || range.end > size {
+            return Err(argument("invalid tensor slice range or step"));
+        }
+        let mut shape = self.shape.clone();
+        let mut strides = self.strides.clone();
+        shape[axis] = range.len().div_ceil(step);
+        strides[axis] = strides[axis].checked_mul(step).ok_or_else(overflow)?;
+        self.as_strided(shape, strides, self.offset_at(axis, range.start)?)
+    }
+
+    pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
+        self.slice(axis, start..start.checked_add(len).ok_or_else(overflow)?, 1)
+    }
+
+    pub fn select(&self, axis: usize, index: usize) -> Result<Self> {
+        if self.shape.get(axis).is_none_or(|&size| index >= size) {
+            return Err(argument("select axis or index is out of range"));
+        }
+        let mut shape = self.shape.clone();
+        let mut strides = self.strides.clone();
+        shape.remove(axis);
+        strides.remove(axis);
+        self.as_strided(shape, strides, self.offset_at(axis, index)?)
+    }
+
+    /// Broadcast into a right-aligned shape. New or expanded axes have stride zero.
+    pub fn expand(&self, shape: Vec<usize>) -> Result<Self> {
+        let leading = shape
+            .len()
+            .checked_sub(self.shape.len())
+            .ok_or_else(|| argument("cannot expand to a lower rank"))?;
+        let mut strides = vec![0; leading];
+        for ((&size, &stride), &target) in
+            self.shape.iter().zip(&self.strides).zip(&shape[leading..])
+        {
+            if size == target {
+                strides.push(stride);
+            } else if size == 1 {
+                strides.push(0);
+            } else {
+                return Err(argument("incompatible broadcast dimensions"));
+            }
+        }
+        self.as_strided(shape, strides, self.storage_offset)
+    }
+
+    /// Reshape by sharing storage, if the new shape is compatible with the original strides.
+    pub fn view(&self, shape: Vec<usize>) -> Result<Self> {
+        self.check_reshape_count(&shape)?;
+        let strides = self
+            .view_strides(&shape)
+            .ok_or_else(|| argument("shape requires a contiguous tensor copy"))?;
+        self.as_strided(shape, strides, self.storage_offset)
+    }
+
+    /// Reshape, copying to contiguous Vulkan storage only when needed.
+    pub fn reshape(&self, shape: Vec<usize>) -> Result<Self> {
+        self.check_reshape_count(&shape)?;
+        if let Some(strides) = self.view_strides(&shape) {
+            return self.as_strided(shape, strides, self.storage_offset);
+        }
+        self.contiguous()?.view(shape)
+    }
+
+    /// Return a row-major tensor, recording a Vulkan copy for non-contiguous views.
+    pub fn contiguous(&self) -> Result<Self> {
+        if self.is_contiguous(MemoryFormat::Contiguous) {
+            return Ok(self.clone());
+        }
+        self.materialize()
+    }
+
+    /// Explicitly download logical bytes in row-major order.
+    pub fn read_bytes(&self) -> Result<Vec<u8>> {
+        if self.numel == 0 {
+            return Ok(Vec::new());
+        }
+        self.packed()?.storage.read_bytes()
+    }
+
+    /// Record a device-to-device copy to a full-size, contiguous storage destination.
+    pub fn copy_to_storage(&self, storage: &StorageHandle) -> Result<()> {
+        self.device().same(storage.device(), "tensor destination")?;
+        if self.numel.checked_mul(self.dtype.bytes()) != Some(storage.len_bytes()) {
+            return Err(argument("copy size does not match destination storage"));
+        }
+        if self.numel == 0 {
+            return Ok(());
+        }
+        let packed = self.packed()?;
+        if packed.storage.shares_allocation(storage) {
+            return Ok(());
+        }
+        self.device().copy_into(&packed.storage.0, &storage.0)
+    }
+
+    /// Enqueue FP32 scalar addition and return a contiguous tensor on the same device.
+    pub fn add_scalar_f32(&self, value: f32) -> Result<Self> {
+        self.binary_scalar_f32(value, BinaryOp::Add)
+    }
+
+    pub fn binary_scalar_f32(&self, value: f32, op: BinaryOp) -> Result<Self> {
+        let input = self.packed_f32()?;
+        if !input.is_empty() && input.len().is_multiple_of(4) {
+            let gpu = self.device();
+            let output: Buffer<f32> = gpu.allocate(input.len())?;
+            let width = gpu.max_linear_width().min(128);
+            let kernel = gpu.kernel_with(
+                include_str!("../shaders/tensor_scalar.wgsl"),
+                "main",
+                &[
+                    ("workgroup_width", width.into()),
+                    ("scalar_bits", value.to_bits().into()),
+                    ("operation", op.shader_code().into()),
+                ],
+            )?;
+            gpu.dispatch(&kernel)
+                .bind(0, &input)
+                .bind(1, &output)
+                .workgroups(gpu.grid((input.len() / 4).div_ceil(width as usize))?)
+                .submit()?;
+            return Self::with_format(
+                StorageHandle::from_buffer(&output)?,
+                self.shape.clone(),
+                DType::F32,
+                MemoryFormat::Contiguous,
+            );
+        }
+        let expression = binary_expression(Expr::from(&input), Expr::from(value), op);
+        self.evaluate_f32(&expression, self.shape.clone())
+    }
+
+    /// Apply a binary operator with right-aligned broadcasting.
+    pub fn binary_f32(&self, other: &Self, op: BinaryOp, alpha: f32) -> Result<Self> {
+        self.device().same(other.device(), "right operand")?;
+        if self.dtype != DType::F32 || other.dtype != DType::F32 {
+            return Err(argument("binary operator requires FP32"));
+        }
+        let shape = broadcast_shape(&self.shape, &other.shape)?;
+        if self.shape != other.shape || !self.is_packed() || !other.is_packed() {
+            return self.binary_strided(other, op, alpha, shape);
+        }
+        let left = self.packed_f32()?;
+        let right = other.packed_f32()?;
+        let mut rhs = Expr::from(&right);
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub) && alpha != 1.0 {
+            rhs = rhs * alpha;
+        }
+        self.evaluate_f32(&binary_expression(Expr::from(&left), rhs, op), shape)
+    }
+
+    fn binary_strided(
+        &self,
+        other: &Self,
+        op: BinaryOp,
+        alpha: f32,
+        shape: Vec<usize>,
+    ) -> Result<Self> {
+        let gpu = self.device();
+        let len = element_count(&shape)?;
+        let result: Buffer<f32> = gpu.allocate(len)?;
+        if len != 0 {
+            let left = self.expand(shape.clone())?;
+            let right = other.expand(shape.clone())?;
+            let left_buffer = left
+                .storage
+                .0
+                .reinterpret::<f32>(left.storage.len_bytes() / 4)?;
+            let right_buffer = right
+                .storage
+                .0
+                .reinterpret::<f32>(right.storage.len_bytes() / 4)?;
+            let a = left.linear_offset()?;
+            let b = right.linear_offset()?;
+            let symbol = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+            };
+            let rhs = if matches!(op, BinaryOp::Add | BinaryOp::Sub) && alpha != 1.0 {
+                format!("(b[{b}] * bitcast<f32>(0x{:08x}u))", alpha.to_bits())
+            } else {
+                format!("b[{b}]")
+            };
+            let body = format!(
+                "@group(0) @binding(0) var<storage, read> a: array<f32>;
+                 @group(0) @binding(1) var<storage, read> b: array<f32>;
+                 @group(0) @binding(2) var<storage, read_write> out: array<f32>;
+                 fn compute_at(i: u32) {{
+                     if i < arrayLength(&out) {{
+                         out[i] = a[{a}] {symbol} {rhs};
+                     }}
+                 }}"
+            );
+            let kernel = gpu.linear_kernel(&body)?;
+            gpu.dispatch(&kernel)
+                .bind(0, &left_buffer)
+                .bind(1, &right_buffer)
+                .bind(2, &result)
+                .workgroups(gpu.linear_grid(len)?)
+                .submit()?;
+        }
+        Self::with_format(
+            StorageHandle::from_buffer(&result)?,
+            shape,
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )
+    }
+
+    fn linear_offset(&self) -> Result<String> {
+        let mut terms = format!("{}u", gpu_index(self.storage_offset)?);
+        let mut divisor = 1u32;
+        for (&size, &stride) in self.shape.iter().zip(&self.strides).rev() {
+            let size = gpu_index(size)?;
+            if size > 1 && stride != 0 {
+                let stride = gpu_index(stride)?;
+                write!(terms, " + ((i / {divisor}u) % {size}u) * {stride}u").unwrap();
+            }
+            divisor = divisor.checked_mul(size).ok_or_else(overflow)?;
+        }
+        Ok(terms)
+    }
+
+    pub fn unary_f32(&self, op: UnaryOp) -> Result<Self> {
+        let input = self.packed_f32()?;
+        let input = Expr::from(&input);
+        let expression = match op {
+            UnaryOp::Relu => input.relu(),
+            UnaryOp::Sigmoid => input.sigmoid(),
+            UnaryOp::Exp => input.exp(),
+            UnaryOp::Log => input.log(),
+            UnaryOp::Sqrt => input.sqrt(),
+            UnaryOp::Sin => input.sin(),
+            UnaryOp::Cos => input.cos(),
+        };
+        self.evaluate_f32(&expression, self.shape.clone())
+    }
+
+    fn evaluate_f32(&self, expression: &Expr, shape: Vec<usize>) -> Result<Self> {
+        let result = self.device().eval(expression)?;
+        Self::with_format(
+            StorageHandle::from_buffer(&result)?,
+            shape,
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )
+    }
+
+    fn packed_f32(&self) -> Result<Buffer<f32>> {
+        if self.dtype != DType::F32 {
+            return Err(argument("operator requires FP32"));
+        }
+        self.packed()?.storage.0.reinterpret(self.numel)
+    }
+
+    /// Sum all FP32 elements into a scalar on the same device.
+    pub fn sum_f32(&self) -> Result<Self> {
+        self.reduce_f32(Gpu::sum)
+    }
+
+    /// Average all FP32 elements into a scalar on the same device.
+    pub fn mean_f32(&self) -> Result<Self> {
+        self.reduce_f32(|gpu, input| {
+            if input.is_empty() {
+                gpu.upload(&[f32::NAN])
+            } else {
+                gpu.mean(input)
+            }
+        })
+    }
+
+    fn reduce_f32(
+        &self,
+        reduce: impl FnOnce(&Gpu, &Buffer<f32>) -> Result<Buffer<f32>>,
+    ) -> Result<Self> {
+        let input = self.packed_f32()?;
+        let result = reduce(self.device(), &input)?;
+        Self::with_format(
+            StorageHandle::from_buffer(&result)?,
+            vec![],
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )
+    }
+
+    /// Matrix product of two FP32 rank-two tensors, materializing strided operands on device.
+    pub fn mm_f32(&self, other: &Self) -> Result<Self> {
+        let (output, _) = self.matrix_product(other, false)?;
+        Ok(output)
+    }
+
+    pub fn mm_f32_profiled(&self, other: &Self) -> Result<(Self, Profile)> {
+        let (output, profile) = self.matrix_product(other, true)?;
+        Ok((output, profile.unwrap()))
+    }
+
+    fn matrix_dimensions(&self, other: &Self) -> Result<[usize; 3]> {
+        self.device().same(other.device(), "right matrix")?;
+        if self.dtype != DType::F32 || other.dtype != DType::F32 {
+            return Err(argument("matrix multiplication requires FP32"));
+        }
+        let ([rows, inner], [rhs_inner, columns]) = (self.shape.as_slice(), other.shape.as_slice())
+        else {
+            return Err(argument(
+                "matrix multiplication requires two rank-two tensors",
+            ));
+        };
+        if inner != rhs_inner {
+            return Err(argument("incompatible matrix dimensions"));
+        }
+        Ok([*rows, *inner, *columns])
+    }
+
+    /// Compute alpha * left @ right + beta * bias with device-side broadcasting.
+    pub fn addmm_f32(&self, left: &Self, right: &Self, alpha: f32, beta: f32) -> Result<Self> {
+        self.device().same(left.device(), "matrix bias")?;
+        if self.dtype != DType::F32 {
+            return Err(argument("matrix bias requires FP32"));
+        }
+        let [rows, _, columns] = left.matrix_dimensions(right)?;
+        let shape = vec![rows, columns];
+        let bias = self.expand(shape.clone())?;
+        if alpha == 0.0 {
+            return if beta == 0.0 {
+                let result = self
+                    .device()
+                    .eval_n(&Expr::from(0.0), element_count(&shape)?)?;
+                Self::with_format(
+                    StorageHandle::from_buffer(&result)?,
+                    shape,
+                    DType::F32,
+                    MemoryFormat::Contiguous,
+                )
+            } else {
+                bias.binary_scalar_f32(beta, BinaryOp::Mul)
+            };
+        }
+        let mut result = left.mm_f32(right)?;
+        if alpha != 1.0 {
+            result = result.binary_scalar_f32(alpha, BinaryOp::Mul)?;
+        }
+        if beta == 0.0 {
+            return Ok(result);
+        }
+        result.binary_f32(&bias, BinaryOp::Add, beta)
+    }
+
+    fn matrix_product(&self, other: &Self, profile: bool) -> Result<(Self, Option<Profile>)> {
+        let [rows, inner, columns] = self.matrix_dimensions(other)?;
+        let left = self.packed_f32()?;
+        let right = other.packed_f32()?;
+        let gpu = self.device();
+        let (result, dispatch) = gpu.prepare_matmul(&left, &right, rows, inner, columns)?;
+        let timing = if profile {
+            let batch = gpu.batch();
+            Some(match dispatch {
+                Some(dispatch) => batch.push(dispatch).profile()?,
+                None => batch.profile()?,
+            })
+        } else {
+            if let Some(dispatch) = dispatch {
+                dispatch.submit()?;
+            }
+            None
+        };
+        let output = Self::with_format(
+            StorageHandle::from_buffer(&result)?,
+            vec![rows, columns],
+            self.dtype,
+            MemoryFormat::Contiguous,
+        )?;
+        Ok((output, timing))
+    }
+
+    /// Enqueue FP32 GELU using the erf form or the tanh approximation.
+    pub fn gelu_f32(&self, approximate_tanh: bool) -> Result<Self> {
+        if self.dtype != DType::F32 {
+            return Err(argument("GELU requires FP32"));
+        }
+        if self.numel == 0 {
+            return Self::with_format(
+                self.device().zeroed_storage(0)?,
+                self.shape.clone(),
+                self.dtype,
+                MemoryFormat::Contiguous,
+            );
+        }
+        let packed = self.packed()?;
+        let input = packed.storage.0.reinterpret::<f32>(self.numel)?;
+        let gpu = self.device();
+        let output = if approximate_tanh {
+            gpu.gelu(&input)?
+        } else {
+            let output: Buffer<f32> = gpu.allocate(self.numel)?;
+            let kernel = gpu.linear_kernel(include_str!("../shaders/gelu.wgsl"))?;
+            gpu.dispatch(&kernel)
+                .bind(0, &input)
+                .bind(1, &output)
+                .workgroups(gpu.linear_grid(self.numel)?)
+                .submit()?;
+            output
+        };
+        Self::with_format(
+            StorageHandle::from_buffer(&output)?,
+            self.shape.clone(),
+            self.dtype,
+            MemoryFormat::Contiguous,
+        )
+    }
+
+    /// Apply stable FP32 softmax independently to each last-dimension row.
+    pub fn softmax_f32(&self, dim: i64) -> Result<Self> {
+        let rank = i64::try_from(self.shape.len().max(1)).map_err(|_| overflow())?;
+        if dim != -1 && dim != rank - 1 {
+            return Err(argument("softmax requires the last dimension"));
+        }
+
+        let input = self.packed_f32()?;
+        let gpu = self.device();
+        let result: Buffer<f32> = gpu.allocate(self.numel)?;
+        if self.numel != 0 {
+            let columns = gpu_index(self.shape.last().copied().unwrap_or(1))?;
+            let max_lanes = 1u32 << gpu.max_linear_width().min(256).ilog2();
+            let lanes = columns.min(max_lanes).next_power_of_two();
+            let kernel = gpu.kernel_with(
+                include_str!("../shaders/tensor_softmax.wgsl"),
+                "main",
+                &[("lanes", lanes.into()), ("columns", columns.into())],
+            )?;
+            gpu.dispatch(&kernel)
+                .bind(0, &input)
+                .bind(1, &result)
+                .workgroups(gpu.grid(self.numel / columns as usize)?)
+                .submit()?;
+        }
+
+        Self::with_format(
+            StorageHandle::from_buffer(&result)?,
+            self.shape.clone(),
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )
+    }
+
+    /// Fill a whole FP32 storage with a Vulkan transfer command.
+    pub fn fill_f32(&self, value: f32) -> Result<()> {
+        if self.numel == 0 {
+            return Ok(());
+        }
+        if self.dtype != DType::F32
+            || !self.is_contiguous(MemoryFormat::Contiguous)
+            || self.byte_span != (0..self.storage.len_bytes())
+        {
+            return Err(argument("FP32 fill requires contiguous whole storage"));
+        }
+        if let Some(raw) = &self.storage.0.raw {
+            let gpu = self.device();
+            let mut recorder = gpu.recorder(0, 0)?;
+            recorder.fill(raw.raw(), self.storage.len_bytes() as u64, value.to_bits());
+            recorder.storage.push(raw.clone());
+            gpu.submit_recorded(recorder, 0)?;
+        }
+        Ok(())
+    }
+
+    fn packed(&self) -> Result<Self> {
+        if self.is_packed() {
+            return Ok(self.clone());
+        }
+        self.materialize()
+    }
+
+    fn is_packed(&self) -> bool {
+        self.is_contiguous(MemoryFormat::Contiguous)
+            && self.byte_span == (0..self.storage.len_bytes())
+    }
+
+    fn offset_at(&self, axis: usize, index: usize) -> Result<usize> {
+        self.strides[axis]
+            .checked_mul(index)
+            .and_then(|offset| offset.checked_add(self.storage_offset))
+            .ok_or_else(overflow)
+    }
+
+    fn check_reshape_count(&self, shape: &[usize]) -> Result<()> {
+        if element_count(shape)? != self.numel {
+            return Err(argument("reshape must preserve the element count"));
+        }
+        Ok(())
+    }
+
+    fn view_strides(&self, shape: &[usize]) -> Option<Vec<usize>> {
+        if self.shape == shape {
+            return Some(self.strides.clone());
+        }
+        if self.numel == 0 || self.shape.is_empty() || self.is_contiguous(MemoryFormat::Contiguous)
+        {
+            return dense_strides(shape, MemoryFormat::Contiguous).ok();
+        }
+
+        // Match each contiguous run of old axes to an equal-sized run of new axes.
+        let mut target_strides = vec![0; shape.len()];
+        let mut target = shape.len();
+        let mut base_stride = *self.strides.last()?;
+        let mut source_elements = 1usize;
+        let mut target_elements = 1usize;
+        for axis in (0..self.shape.len()).rev() {
+            source_elements = source_elements.checked_mul(self.shape[axis])?;
+            if axis > 0
+                && (self.shape[axis - 1] == 1
+                    || source_elements.checked_mul(base_stride) == Some(self.strides[axis - 1]))
+            {
+                continue;
+            }
+
+            while target > 0 && (target_elements < source_elements || shape[target - 1] == 1) {
+                target -= 1;
+                target_strides[target] = target_elements.checked_mul(base_stride)?;
+                target_elements = target_elements.checked_mul(shape[target])?;
+            }
+            if target_elements != source_elements {
+                return None;
+            }
+            if axis > 0 {
+                base_stride = self.strides[axis - 1];
+                source_elements = 1;
+                target_elements = 1;
+            }
+        }
+        (target == 0).then_some(target_strides)
+    }
+
+    fn materialize(&self) -> Result<Self> {
+        let gpu = self.device();
+        let element_bytes = self.dtype.bytes();
+        let bytes = self.numel.checked_mul(element_bytes).ok_or_else(overflow)?;
+        let storage = StorageHandle(Arc::new(gpu.allocate(bytes)?));
+        if bytes != 0 {
+            let word_count = bytes.div_ceil(4);
+            let input = self
+                .storage
+                .0
+                .reinterpret::<u32>(self.storage.len_bytes().div_ceil(4))?;
+            let output = storage.0.reinterpret::<u32>(word_count)?;
+            let mut params = vec![
+                gpu_index(self.byte_span.start)?,
+                gpu_index(self.shape.len())?,
+                gpu_index(element_bytes)?,
+                gpu_index(bytes)?,
+            ];
+            for &size in &self.shape {
+                params.push(gpu_index(size)?);
+            }
+            for (&size, &stride) in self.shape.iter().zip(&self.strides) {
+                let stride = if size == 1 { 0 } else { stride };
+                params.push(gpu_index(
+                    stride.checked_mul(element_bytes).ok_or_else(overflow)?,
+                )?);
+            }
+            let params = gpu.upload(&params)?;
+            let kernel = gpu.linear_kernel(include_str!("../shaders/tensor_copy.wgsl"))?;
+            gpu.dispatch(&kernel)
+                .bind(0, &input)
+                .bind(1, &params)
+                .bind(2, &output)
+                .workgroups(gpu.linear_grid(word_count)?)
+                .submit()?;
+        }
+        Self::with_format(
+            storage,
+            self.shape.clone(),
+            self.dtype,
+            MemoryFormat::Contiguous,
+        )
+    }
+}
+
+fn binary_expression(left: Expr, right: Expr, op: BinaryOp) -> Expr {
+    match op {
+        BinaryOp::Add => left + right,
+        BinaryOp::Sub => left - right,
+        BinaryOp::Mul => left * right,
+        BinaryOp::Div => left / right,
+    }
+}
+
+fn broadcast_shape(left: &[usize], right: &[usize]) -> Result<Vec<usize>> {
+    let rank = left.len().max(right.len());
+    let left = left.iter().rev().copied().chain(std::iter::repeat(1));
+    let right = right.iter().rev().copied().chain(std::iter::repeat(1));
+    let mut shape = left
+        .zip(right)
+        .take(rank)
+        .map(|(left, right)| match (left, right) {
+            (1, right) => Ok(right),
+            (left, 1) => Ok(left),
+            (left, right) if left == right => Ok(left),
+            _ => Err(argument("incompatible broadcast dimensions")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    shape.reverse();
+    Ok(shape)
+}
+
+fn dense_strides(shape: &[usize], format: MemoryFormat) -> Result<Vec<usize>> {
+    let axes: &[usize] = match (format, shape.len()) {
+        (MemoryFormat::Contiguous, _) => &[],
+        (MemoryFormat::ChannelsLast, 4) => &[1, 3, 2, 0],
+        (MemoryFormat::ChannelsLast, 5) => &[1, 4, 3, 2, 0],
+        _ => return Err(argument("channels-last format requires rank 4 or 5")),
+    };
+    let mut strides = vec![0; shape.len()];
+    let mut stride = 1usize;
+    for index in 0..shape.len() {
+        let axis = axes.get(index).copied().unwrap_or(shape.len() - 1 - index);
+        strides[axis] = stride;
+        stride = stride
+            .checked_mul(shape[axis].max(1))
+            .ok_or_else(overflow)?;
+    }
+    Ok(strides)
+}
+
+fn element_count(shape: &[usize]) -> Result<usize> {
+    if shape.contains(&0) {
+        return Ok(0);
+    }
+    shape
+        .iter()
+        .try_fold(1usize, |count, &size| count.checked_mul(size))
+        .ok_or_else(overflow)
+}
+
+fn gpu_index(value: usize) -> Result<u32> {
+    u32::try_from(value).map_err(|_| argument("tensor offset exceeds the Vulkan copy index range"))
+}
+
+fn argument(message: &str) -> Error {
+    Error::Argument(message.into())
+}
+
+fn overflow() -> Error {
+    argument("tensor size or address overflow")
+}

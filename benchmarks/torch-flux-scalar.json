@@ -1,0 +1,23 @@
+{
+  "torch": "2.9.1+cu128",
+  "device": "flux:0",
+  "elements": 1000000,
+  "dtype": "f32",
+  "warmup": 5,
+  "dispatches": 51,
+  "submissions_including_sync": 102,
+  "eager_return_us": {
+    "samples": 51,
+    "p50": 31.0,
+    "p95": 86.3,
+    "min": 15.4,
+    "max": 159.9
+  },
+  "eager_and_sync_wall_us": {
+    "samples": 51,
+    "p50": 72.9,
+    "p95": 160.3,
+    "min": 53.7,
+    "max": 235.9
+  }
+}

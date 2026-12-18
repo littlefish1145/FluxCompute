@@ -1,0 +1,421 @@
+{
+  "schema_version": 1,
+  "measured_at_utc": "2026-12-13T12:15:28.2167047Z",
+  "source": {
+    "git_head": null,
+    "benchmark_source_sha256": "3a5e1d1b09d5a49d07bd8e8b064dc3f0c0efe0bc5acf6f09d5c5e893dfd1b1d7"
+  },
+  "environment": {
+    "os": "Microsoft Windows NT 10.0.26300.0",
+    "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+    "validation_enabled": false
+  },
+  "vector_add_input": {
+    "elements": 10000000,
+    "dtype": "f32",
+    "measured_samples": 51,
+    "warmup_samples": 5,
+    "cuda_driver_comparison": true
+  },
+  "vector_add": {
+    "configuration": [
+      "NVIDIA GeForce RTX 5060 Laptop GPU | Vulkan | NVIDIA 610.47 | n=10000000, samples=51, warmup=5",
+      "FP16=true, subgroups=true, timestamps=true, max_storage_bytes=4294967295"
+    ],
+    "cases": {
+      "FluxCompute": {
+        "device_startup_us": {
+          "samples": 1,
+          "p50": 223537.0,
+          "p95": 223537.0,
+          "min": 223537.0,
+          "max": 223537.0
+        }
+      },
+      "Host upload (2×)": {
+        "wall_us": {
+          "samples": 1,
+          "p50": 39779.8,
+          "p95": 39779.8,
+          "min": 39779.8,
+          "max": 39779.8
+        },
+        "bytes": 80000000.0,
+        "effective_gb_s": 2.011070946
+      },
+      "FluxCompute scalar": {
+        "first_kernel_us": {
+          "samples": 1,
+          "p50": 27735.3,
+          "p95": 27735.3,
+          "min": 27735.3,
+          "max": 27735.3
+        },
+        "cpu_us": {
+          "samples": 51,
+          "p50": 18.0,
+          "p95": 61.5,
+          "min": 10.2,
+          "max": 95.8
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 417.1,
+          "p95": 478.1,
+          "min": 395.3,
+          "max": 501.9
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 338.944,
+          "p95": 341.6,
+          "min": 335.968,
+          "max": 343.616
+        },
+        "effective_gb_s": 354.040785498,
+        "queue_submit_us": {
+          "samples": 51,
+          "p50": 11.5,
+          "p95": 44.6,
+          "min": 7.3,
+          "max": 63.5
+        },
+        "prepare_record_us": {
+          "samples": 51,
+          "p50": 6.6,
+          "p95": 17.0,
+          "min": 2.8,
+          "max": 32.3
+        }
+      },
+      "Host readback": {
+        "wall_us": {
+          "samples": 1,
+          "p50": 14804.5,
+          "p95": 14804.5,
+          "min": 14804.5,
+          "max": 14804.5
+        },
+        "bytes": 40000000.0,
+        "effective_gb_s": 2.701881185
+      },
+      "FluxCompute burst(128)": {
+        "batch_compile_us": {
+          "samples": 1,
+          "p50": 254.4,
+          "p95": 254.4,
+          "min": 254.4,
+          "max": 254.4
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 343.779,
+          "p95": 344.015,
+          "min": 343.447,
+          "max": 344.235
+        },
+        "wall_effective_gb_s": 349.061460997
+      },
+      "FluxCompute Array add": {
+        "cpu_us": {
+          "samples": 51,
+          "p50": 16.6,
+          "p95": 58.6,
+          "min": 11.8,
+          "max": 63.9
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 423.9,
+          "p95": 480.5,
+          "min": 406.8,
+          "max": 503.0
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 338.08,
+          "p95": 340.768,
+          "min": 334.304,
+          "max": 341.664
+        },
+        "effective_gb_s": 354.945575012
+      },
+      "Native wgpu VectorAdd": {
+        "cpu_us": {
+          "samples": 51,
+          "p50": 23.5,
+          "p95": 64.8,
+          "min": 16.8,
+          "max": 72.4
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 430.5,
+          "p95": 468.4,
+          "min": 407.4,
+          "max": 488.8
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 339.52,
+          "p95": 343.936,
+          "min": 332.512,
+          "max": 344.896
+        },
+        "effective_gb_s": 353.440150801
+      },
+      "Native wgpu burst(128)": {
+        "cpu_us": {
+          "samples": 51,
+          "p50": 5.886,
+          "p95": 8.474,
+          "min": 5.114,
+          "max": 9.739
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 350.815,
+          "p95": 353.682,
+          "min": 349.735,
+          "max": 354.8
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 342.714,
+          "p95": 342.969,
+          "min": 342.501,
+          "max": 343.042
+        },
+        "effective_gb_s": 350.146186033
+      },
+      "Native wgpu inline(128)": {
+        "cpu_us": {
+          "samples": 51,
+          "p50": 1.689,
+          "p95": 2.588,
+          "min": 1.536,
+          "max": 2.797
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 344.889,
+          "p95": 345.907,
+          "min": 344.364,
+          "max": 346.236
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 341.914,
+          "p95": 342.362,
+          "min": 341.625,
+          "max": 342.505
+        },
+        "effective_gb_s": 350.965447452
+      },
+      "CUDA VectorAdd": {
+        "cpu_us": {
+          "samples": 51,
+          "p50": 2.9,
+          "p95": 3.3,
+          "min": 2.6,
+          "max": 18.3
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 351.3,
+          "p95": 359.7,
+          "min": 348.1,
+          "max": 364.5
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 343.008,
+          "p95": 346.432,
+          "min": 340.576,
+          "max": 357.184
+        },
+        "effective_gb_s": 349.84606773
+      },
+      "CUDA burst (128)": {
+        "cpu_us": {
+          "samples": 51,
+          "p50": 3.882,
+          "p95": 6.139,
+          "min": 3.483,
+          "max": 7.077
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 343.369,
+          "p95": 343.639,
+          "min": 342.872,
+          "max": 343.913
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 342.944,
+          "p95": 343.236,
+          "min": 342.473,
+          "max": 343.271
+        },
+        "effective_gb_s": 349.91135579
+      },
+      "Fused (1 dispatch)": {
+        "cpu_us": {
+          "samples": 51,
+          "p50": 62.1,
+          "p95": 78.3,
+          "min": 49.4,
+          "max": 179.5
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 547.4,
+          "p95": 578.7,
+          "min": 530.6,
+          "max": 1139.4
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 394.112,
+          "p95": 398.016,
+          "min": 389.664,
+          "max": 399.328
+        },
+        "effective_gb_s": 405.975966223
+      },
+      "Eager (3 dispatches)": {
+        "cpu_us": {
+          "samples": 51,
+          "p50": 144.6,
+          "p95": 194.3,
+          "min": 105.3,
+          "max": 238.3
+        },
+        "wall_us": {
+          "samples": 51,
+          "p50": 38898.0,
+          "p95": 42099.6,
+          "min": 27211.4,
+          "max": 42614.3
+        },
+        "gpu_us": {
+          "samples": 51,
+          "p50": 803.712,
+          "p95": 814.176,
+          "min": 783.424,
+          "max": 818.144
+        },
+        "effective_gb_s": 398.152572066
+      },
+      "Autotune": {
+        "selected_width": 64.0
+      },
+      "Pool": {
+        "hits": 168.0,
+        "misses": 118.0
+      },
+      "Pipeline": {
+        "hits": 361.0,
+        "misses": 8.0
+      }
+    }
+  },
+  "submission_modes": {
+    "configuration": [
+      "NVIDIA GeForce RTX 5060 Laptop GPU | 128 dispatches × 1024 FP32 elements | 31 samples"
+    ],
+    "cases": {
+      "Submission modes": {
+        "commands": 128.0,
+        "elements": 1024.0,
+        "warmup_samples": 5.0
+      },
+      "Wait after each": {
+        "cpu_us_per_kernel": {
+          "samples": 31,
+          "p50": 14.067,
+          "p95": 28.306,
+          "min": 10.4,
+          "max": 28.5
+        },
+        "wall_us_per_kernel": {
+          "samples": 31,
+          "p50": 56.554,
+          "p95": 70.76,
+          "min": 49.952,
+          "max": 72.148
+        },
+        "submits_per_sample": 128.0
+      },
+      "Async individual": {
+        "cpu_us_per_kernel": {
+          "samples": 31,
+          "p50": 11.116,
+          "p95": 29.362,
+          "min": 9.703,
+          "max": 32.838
+        },
+        "wall_us_per_kernel": {
+          "samples": 31,
+          "p50": 11.767,
+          "p95": 29.707,
+          "min": 10.324,
+          "max": 33.174
+        },
+        "submits_per_sample": 128.0
+      },
+      "Batch": {
+        "cpu_us_per_kernel": {
+          "samples": 31,
+          "p50": 1.218,
+          "p95": 1.918,
+          "min": 1.128,
+          "max": 2.238
+        },
+        "wall_us_per_kernel": {
+          "samples": 31,
+          "p50": 2.571,
+          "p95": 3.329,
+          "min": 2.428,
+          "max": 3.615
+        },
+        "submits_per_sample": 1.0
+      },
+      "Stream": {
+        "cpu_us_per_kernel": {
+          "samples": 31,
+          "p50": 1.134,
+          "p95": 1.824,
+          "min": 1.052,
+          "max": 3.334
+        },
+        "wall_us_per_kernel": {
+          "samples": 31,
+          "p50": 2.446,
+          "p95": 3.387,
+          "min": 2.313,
+          "max": 4.619
+        },
+        "submits_per_sample": 1.0
+      },
+      "Pre-recorded replay": {
+        "cpu_us_per_kernel": {
+          "samples": 31,
+          "p50": 0.078,
+          "p95": 0.121,
+          "min": 0.067,
+          "max": 0.207
+        },
+        "wall_us_per_kernel": {
+          "samples": 31,
+          "p50": 1.334,
+          "p95": 1.482,
+          "min": 1.304,
+          "max": 1.484
+        },
+        "submits_per_sample": 1.0
+      }
+    }
+  }
+}

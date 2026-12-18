@@ -1,0 +1,461 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <ATen/ATen.h>
+#include <ATen/EmptyTensor.h>
+#include <ATen/ExpandUtils.h>
+#include <ATen/InferSize.h>
+#include <ATen/TensorUtils.h>
+#include <ATen/detail/PrivateUse1HooksInterface.h>
+#include <c10/core/SymIntArrayRef.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
+#include <torch/library.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <tuple>
+
+#include "fluxcompute.h"
+
+namespace {
+constexpr auto device_type = c10::DeviceType::PrivateUse1;
+constexpr auto dispatch_keys = c10::DispatchKeySet(c10::DispatchKey::PrivateUse1);
+
+void check(int32_t status) {
+    TORCH_CHECK(status == 0, "FluxCompute Vulkan: ", flux_last_error());
+}
+
+c10::Device flux_device() { return {device_type, 0}; }
+
+void check_device(c10::Device device) {
+    TORCH_CHECK(device.type() == device_type && device.index() <= 0,
+                "FluxCompute supports one Vulkan device at flux:0");
+}
+
+struct AddressRegistry {
+    std::mutex mutex;
+    std::map<uintptr_t, size_t> entries;
+};
+
+AddressRegistry& address_registry() {
+    static auto* registry = new AddressRegistry;
+    return *registry;
+}
+
+using StorageOwner = std::unique_ptr<FluxStorage, decltype(&flux_storage_free)>;
+
+struct Allocation {
+    StorageOwner storage;
+    void* address = nullptr;
+    bool registered = false;
+
+    explicit Allocation(StorageOwner storage) : storage(std::move(storage)) {}
+
+    ~Allocation() {
+        if (registered) {
+            auto& registry = address_registry();
+            std::lock_guard lock(registry.mutex);
+            registry.entries.erase(reinterpret_cast<uintptr_t>(address));
+        }
+        if (address) VirtualFree(address, 0, MEM_RELEASE);
+    }
+};
+
+void delete_allocation(void* context) {
+    delete static_cast<Allocation*>(context);
+}
+
+c10::DataPtr make_data_ptr(StorageOwner storage, size_t bytes) {
+    auto allocation = std::make_unique<Allocation>(std::move(storage));
+    // Reserve an offsettable, inaccessible address range. Device bytes live in Vulkan.
+    const auto length = std::max<size_t>(bytes, 1);
+    auto* address = VirtualAlloc(nullptr, length, MEM_RESERVE, PAGE_NOACCESS);
+    TORCH_CHECK(address, "FluxCompute could not reserve a device address, Win32 error ", GetLastError());
+    allocation->address = address;
+    auto& registry = address_registry();
+    {
+        std::lock_guard lock(registry.mutex);
+        registry.entries.emplace(reinterpret_cast<uintptr_t>(address), length);
+    }
+    allocation->registered = true;
+    return {address, allocation.release(), delete_allocation, flux_device()};
+}
+
+class Allocator final : public c10::Allocator {
+public:
+    c10::DataPtr allocate(size_t bytes) override {
+        FluxStorage* storage = nullptr;
+        check(flux_storage_alloc(bytes, &storage));
+        return make_data_ptr(StorageOwner(storage, flux_storage_free), bytes);
+    }
+
+    void copy_data(void*, const void*, size_t) const override {
+        TORCH_CHECK_NOT_IMPLEMENTED(false, "Raw FluxCompute copies require tensor storage metadata");
+    }
+};
+
+Allocator allocator;
+
+FluxStorage* storage_handle(const at::Tensor& tensor) {
+    check_device(tensor.device());
+    auto* context = tensor.storage().data_ptr().cast_context<Allocation>(delete_allocation);
+    TORCH_CHECK(context, "FluxCompute tensor uses an unknown allocator");
+    return context->storage.get();
+}
+
+uint32_t dtype_code(at::ScalarType dtype) {
+    switch (dtype) {
+        case at::kFloat: return FLUX_F32;
+        case at::kHalf: return FLUX_F16;
+        case at::kBFloat16: return FLUX_BF16;
+        case at::kInt: return FLUX_I32;
+        case at::kLong: return FLUX_I64;
+        case at::kUInt32: return FLUX_U32;
+        case at::kByte: return FLUX_U8;
+        case at::kBool: return FLUX_BOOL;
+        default: TORCH_CHECK_NOT_IMPLEMENTED(false, "FluxCompute storage dtype ", dtype);
+    }
+}
+
+FluxView describe(const at::Tensor& tensor) {
+    return {storage_handle(tensor), tensor.sizes().data(), tensor.strides().data(),
+            static_cast<size_t>(tensor.dim()), tensor.storage_offset(), dtype_code(tensor.scalar_type())};
+}
+
+bool available() { return flux_device_available() == 0; }
+
+void synchronize() { check(flux_device_synchronize()); }
+
+std::tuple<int64_t, int64_t, int64_t, int64_t> device_stats() {
+    FluxStats stats{};
+    check(flux_device_stats(&stats));
+    return {static_cast<int64_t>(stats.allocated_bytes), static_cast<int64_t>(stats.reserved_bytes),
+            static_cast<int64_t>(stats.dispatches), static_cast<int64_t>(stats.submissions)};
+}
+
+class Guard final : public c10::impl::DeviceGuardImplInterface {
+public:
+    c10::DeviceType type() const override { return device_type; }
+    c10::Device getDevice() const override { return flux_device(); }
+    c10::Device exchangeDevice(c10::Device device) const override {
+        check_device(device);
+        return flux_device();
+    }
+    void setDevice(c10::Device device) const override { check_device(device); }
+    void uncheckedSetDevice(c10::Device) const noexcept override {}
+    c10::Stream getStream(c10::Device) const noexcept override {
+        return c10::Stream(c10::Stream::DEFAULT, flux_device());
+    }
+    c10::Stream exchangeStream(c10::Stream) const noexcept override {
+        return getStream(flux_device());
+    }
+    c10::DeviceIndex deviceCount() const noexcept override { return available() ? 1 : 0; }
+    void synchronizeStream(const c10::Stream&) const override { synchronize(); }
+    void synchronizeDevice(c10::DeviceIndex device) const override {
+        check_device({device_type, device});
+        synchronize();
+    }
+};
+
+C10_REGISTER_GUARD_IMPL(PrivateUse1, Guard);
+
+class Hooks final : public at::PrivateUse1HooksInterface {
+public:
+    bool isBuilt() const override { return true; }
+    bool isAvailable() const override { return available(); }
+    c10::DeviceIndex deviceCount() const override { return available() ? 1 : 0; }
+    bool hasPrimaryContext(c10::DeviceIndex device) const override {
+        return device == 0 && flux_device_initialized() != 0;
+    }
+    c10::DeviceIndex getCurrentDevice() const override { return 0; }
+    void setCurrentDevice(c10::DeviceIndex device) const override { check_device({device_type, device}); }
+    c10::DeviceIndex exchangeDevice(c10::DeviceIndex device) const override {
+        setCurrentDevice(device);
+        return 0;
+    }
+    c10::DeviceIndex maybeExchangeDevice(c10::DeviceIndex device) const override {
+        return exchangeDevice(device);
+    }
+    at::Device getDeviceFromPtr(void* ptr) const override {
+        auto& registry = address_registry();
+        std::lock_guard lock(registry.mutex);
+        const auto address = reinterpret_cast<uintptr_t>(ptr);
+        auto allocation = registry.entries.upper_bound(address);
+        TORCH_CHECK(allocation != registry.entries.begin(), "Unknown FluxCompute address");
+        --allocation;
+        TORCH_CHECK(address - allocation->first < allocation->second, "Unknown FluxCompute address");
+        return flux_device();
+    }
+};
+
+const auto register_device = [] {
+    c10::SetAllocator(device_type, &allocator);
+    static Hooks hooks;
+    at::RegisterPrivateUse1HooksInterface(&hooks);
+    return true;
+}();
+
+at::ScalarType tensor_dtype(
+    std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout,
+    std::optional<at::Device> device, std::optional<bool> pinned) {
+    check_device(device.value_or(flux_device()));
+    TORCH_CHECK(layout.value_or(at::kStrided) == at::kStrided, "FluxCompute requires strided layout");
+    TORCH_CHECK(!pinned.value_or(false), "FluxCompute storage cannot be pinned host memory");
+    auto type = dtype.value_or(at::get_default_dtype_as_scalartype());
+    dtype_code(type);
+    return type;
+}
+
+at::Tensor flux_empty(c10::SymIntArrayRef size, std::optional<at::ScalarType> dtype,
+                      std::optional<at::Layout> layout, std::optional<at::Device> device,
+                      std::optional<bool> pinned, std::optional<at::MemoryFormat> format) {
+    return at::detail::empty_generic_symint(size, &allocator, dispatch_keys,
+                                           tensor_dtype(dtype, layout, device, pinned), format);
+}
+
+at::Tensor flux_empty_strided(c10::SymIntArrayRef sizes, c10::SymIntArrayRef strides,
+                              std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout,
+                              std::optional<at::Device> device, std::optional<bool> pinned) {
+    for (auto stride : C10_AS_INTARRAYREF_SLOW(strides)) {
+        TORCH_CHECK(stride >= 0, "Negative FluxCompute strides are unsupported");
+    }
+    return at::detail::empty_strided_symint_generic(sizes, strides, &allocator, dispatch_keys,
+                                                    tensor_dtype(dtype, layout, device, pinned));
+}
+
+at::Tensor alias(const at::Tensor& self, at::IntArrayRef sizes, at::IntArrayRef strides, int64_t offset) {
+    TORCH_CHECK(sizes.size() == strides.size(), "FluxCompute view rank mismatch");
+    const FluxView view{storage_handle(self), sizes.data(), strides.data(), sizes.size(),
+                        offset, dtype_code(self.scalar_type())};
+    check(flux_view_check(&view));
+    auto result = at::detail::make_tensor<c10::TensorImpl>(
+        c10::TensorImpl::VIEW, c10::Storage(self.storage()), self.key_set(), self.dtype());
+    result.unsafeGetTensorImpl()->set_sizes_and_strides(sizes, strides, offset);
+    return result;
+}
+
+at::Tensor flux_as_strided(const at::Tensor& self, c10::SymIntArrayRef sizes,
+                           c10::SymIntArrayRef strides, std::optional<c10::SymInt> offset) {
+    return alias(self, C10_AS_INTARRAYREF_SLOW(sizes), C10_AS_INTARRAYREF_SLOW(strides),
+                 offset ? offset->expect_int() : self.storage_offset());
+}
+
+at::Tensor flux_view(const at::Tensor& self, c10::SymIntArrayRef sizes) {
+    auto shape = at::infer_size_dv(C10_AS_INTARRAYREF_SLOW(sizes), self.numel());
+    auto strides = at::detail::computeStride(self.sizes(), self.strides(), shape);
+    TORCH_CHECK(strides, "FluxCompute view is incompatible with the tensor's strides");
+    return alias(self, shape, *strides, self.storage_offset());
+}
+
+at::Tensor reshape_alias(const at::Tensor& self, c10::SymIntArrayRef sizes, c10::SymIntArrayRef strides) {
+    return alias(self, C10_AS_INTARRAYREF_SLOW(sizes), C10_AS_INTARRAYREF_SLOW(strides),
+                 self.storage_offset());
+}
+
+bool full_storage(const at::Tensor& tensor) {
+    return tensor.is_contiguous() && tensor.storage_offset() == 0 &&
+           tensor.nbytes() == tensor.storage().nbytes();
+}
+
+at::Tensor& flux_copy(at::Tensor& dst, const at::Tensor& src, bool /*non_blocking*/) {
+    TORCH_CHECK(dst.sizes() == src.sizes(), "FluxCompute copy requires matching shapes");
+    TORCH_CHECK(dst.scalar_type() == src.scalar_type(), "FluxCompute copy requires matching dtypes");
+    if (dst.is_same(src) || dst.numel() == 0) return dst;
+
+    if (dst.device().type() == device_type) {
+        TORCH_CHECK(full_storage(dst), "FluxCompute copy destination must cover contiguous storage");
+        auto* storage = storage_handle(dst);
+        if (src.device().is_cpu()) {
+            auto host = src.contiguous();
+            check(flux_storage_write(storage, static_cast<const uint8_t*>(host.const_data_ptr()), host.nbytes()));
+        } else {
+            auto source = describe(src);
+            check(flux_view_copy(&source, storage));
+        }
+        return dst;
+    }
+
+    TORCH_CHECK(dst.device().is_cpu(), "FluxCompute copy supports CPU and FluxCompute devices");
+    auto source = describe(src);
+    if (dst.is_contiguous()) {
+        check(flux_view_read(&source, static_cast<uint8_t*>(dst.mutable_data_ptr()), dst.nbytes()));
+    } else {
+        auto host = at::empty(dst.sizes(), dst.options(), at::MemoryFormat::Contiguous);
+        check(flux_view_read(&source, static_cast<uint8_t*>(host.mutable_data_ptr()), host.nbytes()));
+        dst.copy_(host);
+    }
+    return dst;
+}
+
+at::Tensor copy_from(const at::Tensor& src, const at::Tensor& dst, bool non_blocking) {
+    auto result = dst;
+    flux_copy(result, src, non_blocking);
+    return result;
+}
+
+at::Scalar local_scalar(const at::Tensor& self) {
+    TORCH_CHECK(self.numel() == 1, "FluxCompute scalar read requires exactly one element");
+    auto host = at::empty({}, self.options().device(at::kCPU));
+    auto source = describe(self);
+    check(flux_view_read(&source, static_cast<uint8_t*>(host.mutable_data_ptr()), host.nbytes()));
+    return host.item();
+}
+
+at::Tensor from_storage(FluxStorage* allocation, at::IntArrayRef shape, at::ScalarType dtype) {
+    auto owner = StorageOwner(allocation, flux_storage_free);
+    const auto bytes = at::detail::computeStorageNbytesContiguous(shape, c10::elementSize(dtype));
+    auto data = make_data_ptr(std::move(owner), bytes);
+    auto storage = c10::Storage(c10::Storage::use_byte_size_t(), bytes, std::move(data), &allocator, true);
+    auto tensor = at::detail::make_tensor<c10::TensorImpl>(
+        std::move(storage), dispatch_keys, c10::scalarTypeToTypeMeta(dtype));
+    tensor.unsafeGetTensorImpl()->set_sizes_contiguous(shape);
+    return tensor;
+}
+
+template <FluxBinaryOp op>
+at::Tensor binary_scalar_alpha(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
+    auto input = describe(self);
+    FluxStorage* result = nullptr;
+    check(flux_binary_scalar_f32(op, &input, other.toFloat() * alpha.toFloat(), &result));
+    return from_storage(result, self.sizes(), self.scalar_type());
+}
+
+template <FluxBinaryOp op>
+at::Tensor binary_tensor_alpha(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+    if (other.device().is_cpu() && other.dim() == 0) {
+        return binary_scalar_alpha<op>(self, other.item(), alpha);
+    }
+    const auto left = describe(self);
+    const auto right = describe(other);
+    const auto shape = at::infer_size(self.sizes(), other.sizes());
+    FluxStorage* result = nullptr;
+    check(flux_binary_f32(op, &left, &right, alpha.toFloat(), &result));
+    return from_storage(result, shape, self.scalar_type());
+}
+
+template <FluxBinaryOp op>
+at::Tensor binary_scalar(const at::Tensor& self, const at::Scalar& other) {
+    return binary_scalar_alpha<op>(self, other, 1);
+}
+
+template <FluxBinaryOp op>
+at::Tensor binary_tensor(const at::Tensor& self, const at::Tensor& other) {
+    return binary_tensor_alpha<op>(self, other, 1);
+}
+
+template <FluxUnaryOp op>
+at::Tensor unary(const at::Tensor& self) {
+    const auto input = describe(self);
+    FluxStorage* result = nullptr;
+    check(flux_unary_f32(op, &input, &result));
+    return from_storage(result, self.sizes(), self.scalar_type());
+}
+template <FluxReduceOp op>
+at::Tensor reduce(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
+    TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() == at::kFloat &&
+                                dtype.value_or(at::kFloat) == at::kFloat,
+                                "FluxCompute sum and mean require FP32 input and output");
+    const auto input = describe(self);
+    FluxStorage* result = nullptr;
+    check(flux_reduce_f32(op, &input, &result));
+    return from_storage(result, {}, at::kFloat);
+}
+
+at::Tensor mm(const at::Tensor& self, const at::Tensor& other) {
+    const auto left = describe(self);
+    const auto right = describe(other);
+    FluxStorage* result = nullptr;
+    check(flux_mm_f32(&left, &right, &result));
+    return from_storage(result, {self.size(0), other.size(1)}, at::kFloat);
+}
+
+std::tuple<at::Tensor, int64_t> mm_profiled(const at::Tensor& self, const at::Tensor& other) {
+    const auto left = describe(self);
+    const auto right = describe(other);
+    FluxStorage* result = nullptr;
+    int64_t elapsed = -1;
+    check(flux_mm_profiled_f32(&left, &right, &result, &elapsed));
+    return {from_storage(result, {self.size(0), other.size(1)}, at::kFloat), elapsed};
+}
+
+at::Tensor addmm(const at::Tensor& self, const at::Tensor& left, const at::Tensor& right,
+                 const at::Scalar& beta, const at::Scalar& alpha) {
+    auto bias = describe(self);
+    auto lhs = describe(left);
+    auto rhs = describe(right);
+    FluxStorage* result = nullptr;
+    check(flux_addmm_f32(&bias, &lhs, &rhs, alpha.toFloat(), beta.toFloat(), &result));
+    return from_storage(result, {left.size(0), right.size(1)}, at::kFloat);
+}
+
+at::Tensor gelu(const at::Tensor& self, c10::string_view approximate) {
+    TORCH_CHECK(approximate == "none" || approximate == "tanh", "Invalid GELU approximation mode");
+    const auto input = describe(self);
+    FluxStorage* result = nullptr;
+    check(flux_gelu_f32(&input, approximate == "tanh", &result));
+    return from_storage(result, self.sizes(), at::kFloat);
+}
+
+at::Tensor flux_softmax(const at::Tensor& self, int64_t dim, bool half_to_float) {
+    TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() == at::kFloat && !half_to_float,
+                                "FluxCompute softmax requires FP32 input and output");
+    const int64_t rank = std::max<int64_t>(1, self.dim());
+    TORCH_CHECK_INDEX(dim >= -rank && dim < rank, "softmax dimension out of range");
+    TORCH_CHECK_NOT_IMPLEMENTED(dim == -1 || dim == rank - 1,
+                                "FluxCompute softmax requires the last dimension");
+    const auto input = describe(self);
+    FluxStorage* result = nullptr;
+    check(flux_softmax_f32(&input, dim, &result));
+    return from_storage(result, self.sizes(), at::kFloat);
+}
+
+at::Tensor& fill(at::Tensor& self, const at::Scalar& value) {
+    auto output = describe(self);
+    check(flux_fill_f32(&output, value.toFloat()));
+    return self;
+}
+} // namespace
+
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
+    ops.impl("empty.memory_format", TORCH_FN(flux_empty));
+    ops.impl("empty_strided", TORCH_FN(flux_empty_strided));
+    ops.impl("as_strided", TORCH_FN(flux_as_strided));
+    ops.impl("view", TORCH_FN(flux_view));
+    ops.impl("_reshape_alias", TORCH_FN(reshape_alias));
+    ops.impl("copy_", TORCH_FN(flux_copy));
+    ops.impl("_copy_from", TORCH_FN(copy_from));
+    ops.impl("_local_scalar_dense", TORCH_FN(local_scalar));
+    ops.impl("add.Scalar", TORCH_FN(binary_scalar_alpha<FLUX_ADD>));
+    ops.impl("add.Tensor", TORCH_FN(binary_tensor_alpha<FLUX_ADD>));
+    ops.impl("sub.Scalar", TORCH_FN(binary_scalar_alpha<FLUX_SUB>));
+    ops.impl("sub.Tensor", TORCH_FN(binary_tensor_alpha<FLUX_SUB>));
+    ops.impl("mul.Scalar", TORCH_FN(binary_scalar<FLUX_MUL>));
+    ops.impl("mul.Tensor", TORCH_FN(binary_tensor<FLUX_MUL>));
+    ops.impl("div.Scalar", TORCH_FN(binary_scalar<FLUX_DIV>));
+    ops.impl("div.Tensor", TORCH_FN(binary_tensor<FLUX_DIV>));
+    ops.impl("relu", TORCH_FN(unary<FLUX_RELU>));
+    ops.impl("sigmoid", TORCH_FN(unary<FLUX_SIGMOID>));
+    ops.impl("exp", TORCH_FN(unary<FLUX_EXP>));
+    ops.impl("log", TORCH_FN(unary<FLUX_LOG>));
+    ops.impl("sqrt", TORCH_FN(unary<FLUX_SQRT>));
+    ops.impl("sin", TORCH_FN(unary<FLUX_SIN>));
+    ops.impl("cos", TORCH_FN(unary<FLUX_COS>));
+    ops.impl("sum", TORCH_FN(reduce<FLUX_SUM>));
+    ops.impl("mean", TORCH_FN(reduce<FLUX_MEAN>));
+    ops.impl("mm", TORCH_FN(mm));
+    ops.impl("addmm", TORCH_FN(addmm));
+    ops.impl("gelu", TORCH_FN(gelu));
+    ops.impl("_softmax", TORCH_FN(flux_softmax));
+    ops.impl("fill_.Scalar", TORCH_FN(fill));
+}
+
+TORCH_LIBRARY(flux_compute, ops) {
+    ops.def("is_available() -> bool", TORCH_FN(available));
+    ops.def("synchronize() -> ()", TORCH_FN(synchronize));
+    ops.def("stats() -> (int, int, int, int)", TORCH_FN(device_stats));
+    ops.def("mm_profiled(Tensor left, Tensor right) -> (Tensor, int)", TORCH_FN(mm_profiled));
+}

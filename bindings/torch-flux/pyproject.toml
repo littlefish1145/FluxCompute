@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torch-flux"
+version = "0.1.0"
+description = "FluxCompute Vulkan PrivateUse1 backend for PyTorch"
+requires-python = ">=3.12,<3.13"
+dependencies = ["torch==2.9.1+cu128"]
+
+[tool.setuptools]
+packages = ["torch_flux"]
+
+[tool.setuptools.package-data]
+torch_flux = ["*.dll"]

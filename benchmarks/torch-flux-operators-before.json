@@ -1,0 +1,188 @@
+{
+  "measured_at_utc": "2026-12-13T12:47:13.177468+00:00",
+  "torch": "2.9.1+cu128",
+  "cuda_adapter": "NVIDIA GeForce RTX 5060 Laptop GPU",
+  "cuda_matmul_fp32_precision": "ieee",
+  "wall_sampling": "separate warmed backend blocks",
+  "seed": 8247,
+  "samples": 31,
+  "warmup": 8,
+  "add_elements": 10000000,
+  "results": {
+    "mm_256": {
+      "flux": {
+        "return_us": {
+          "samples": 31,
+          "p50": 14.6,
+          "p95": 60.0,
+          "min": 13.4,
+          "max": 105.5
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 84.0,
+          "p95": 246.8,
+          "min": 81.9,
+          "max": 322.4
+        }
+      },
+      "cuda": {
+        "return_us": {
+          "samples": 31,
+          "p50": 17.4,
+          "p95": 21.0,
+          "min": 15.8,
+          "max": 23.0
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 30.4,
+          "p95": 34.5,
+          "min": 28.3,
+          "max": 34.8
+        },
+        "event_gpu_us": {
+          "samples": 31,
+          "p50": 29.7279991209507,
+          "p95": 54.976001381874084,
+          "min": 16.3199994713068,
+          "max": 188.54400515556335
+        },
+        "gpu_tflops": 1.128714780415633
+      },
+      "flux_dispatches_including_warmup": 39,
+      "flux_over_cuda_wall_p50": 2.763157894736842
+    },
+    "mm_1024": {
+      "flux": {
+        "return_us": {
+          "samples": 31,
+          "p50": 66.7,
+          "p95": 89.8,
+          "min": 31.4,
+          "max": 98.6
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 2332.4,
+          "p95": 2369.3,
+          "min": 2305.2,
+          "max": 2386.4
+        }
+      },
+      "cuda": {
+        "return_us": {
+          "samples": 31,
+          "p50": 19.3,
+          "p95": 42.2,
+          "min": 17.6,
+          "max": 46.8
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 249.4,
+          "p95": 272.0,
+          "min": 245.5,
+          "max": 275.4
+        },
+        "event_gpu_us": {
+          "samples": 31,
+          "p50": 254.2400062084198,
+          "p95": 286.8480086326599,
+          "min": 246.5279996395111,
+          "max": 303.5840094089508
+        },
+        "gpu_tflops": 8.44667871129434
+      },
+      "flux_dispatches_including_warmup": 39,
+      "flux_over_cuda_wall_p50": 9.35204490777867
+    },
+    "mm_2048": {
+      "flux": {
+        "return_us": {
+          "samples": 31,
+          "p50": 176.1,
+          "p95": 222.0,
+          "min": 97.0,
+          "max": 245.0
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 17960.0,
+          "p95": 18129.0,
+          "min": 17842.1,
+          "max": 18507.7
+        }
+      },
+      "cuda": {
+        "return_us": {
+          "samples": 31,
+          "p50": 22.9,
+          "p95": 92.1,
+          "min": 13.1,
+          "max": 108.4
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 1614.6,
+          "p95": 1681.1,
+          "min": 1585.0,
+          "max": 1687.4
+        },
+        "event_gpu_us": {
+          "samples": 31,
+          "p50": 1635.167956352234,
+          "p95": 1670.6559658050537,
+          "min": 1614.1760349273682,
+          "max": 1674.5599508285522
+        },
+        "gpu_tflops": 10.50648596510245
+      },
+      "flux_dispatches_including_warmup": 39,
+      "flux_over_cuda_wall_p50": 11.12349808001982
+    },
+    "add_scalar": {
+      "flux": {
+        "return_us": {
+          "samples": 31,
+          "p50": 48.6,
+          "p95": 85.6,
+          "min": 28.0,
+          "max": 107.6
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 314.4,
+          "p95": 915.2,
+          "min": 287.5,
+          "max": 939.6
+        }
+      },
+      "cuda": {
+        "return_us": {
+          "samples": 31,
+          "p50": 9.4,
+          "p95": 31.7,
+          "min": 7.7,
+          "max": 70.1
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 244.0,
+          "p95": 260.2,
+          "min": 237.4,
+          "max": 295.5
+        },
+        "event_gpu_us": {
+          "samples": 31,
+          "p50": 238.43200504779816,
+          "p95": 242.62399971485138,
+          "min": 234.3679964542389,
+          "max": 243.6479926109314
+        }
+      },
+      "flux_dispatches_including_warmup": 39,
+      "flux_over_cuda_wall_p50": 1.2885245901639344
+    }
+  }
+}

@@ -1,0 +1,40 @@
+.version 8.0
+.target sm_50
+.address_size 64
+
+.visible .entry vector_add(
+    .param .u64 a,
+    .param .u64 b,
+    .param .u64 output,
+    .param .u32 count
+) {
+    .reg .pred %outside;
+    .reg .u32 %block_x, %block_y, %grid_x, %block, %width, %lane, %i, %count;
+    .reg .u64 %a, %b, %output, %offset;
+    .reg .f32 %x, %y, %sum;
+
+    mov.u32 %block_x, %ctaid.x;
+    mov.u32 %block_y, %ctaid.y;
+    mov.u32 %grid_x, %nctaid.x;
+    mad.lo.u32 %block, %block_y, %grid_x, %block_x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %lane, %tid.x;
+    mad.lo.u32 %i, %block, %width, %lane;
+    ld.param.u32 %count, [count];
+    setp.ge.u32 %outside, %i, %count;
+    @%outside bra DONE;
+
+    ld.param.u64 %a, [a];
+    ld.param.u64 %b, [b];
+    ld.param.u64 %output, [output];
+    mul.wide.u32 %offset, %i, 4;
+    add.u64 %a, %a, %offset;
+    add.u64 %b, %b, %offset;
+    add.u64 %output, %output, %offset;
+    ld.global.f32 %x, [%a];
+    ld.global.f32 %y, [%b];
+    add.f32 %sum, %x, %y;
+    st.global.f32 [%output], %sum;
+DONE:
+    ret;
+}

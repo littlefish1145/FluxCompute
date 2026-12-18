@@ -1,0 +1,215 @@
+{
+  "measured_at_utc": "2026-12-13T12:51:35.488424+00:00",
+  "torch": "2.9.1+cu128",
+  "cuda_adapter": "NVIDIA GeForce RTX 5060 Laptop GPU",
+  "cuda_matmul_fp32_precision": "ieee",
+  "wall_sampling": "separate warmed backend blocks",
+  "seed": 8247,
+  "samples": 31,
+  "warmup": 8,
+  "add_elements": 10000000,
+  "results": {
+    "mm_256": {
+      "flux": {
+        "return_us": {
+          "samples": 31,
+          "p50": 25.8,
+          "p95": 78.2,
+          "min": 15.9,
+          "max": 82.6
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 87.2,
+          "p95": 131.7,
+          "min": 74.9,
+          "max": 137.0
+        },
+        "timestamp_gpu_us": {
+          "samples": 31,
+          "p50": 24.64,
+          "p95": 25.12,
+          "min": 23.168,
+          "max": 25.152
+        },
+        "gpu_tflops": 1.3617870129870129
+      },
+      "cuda": {
+        "return_us": {
+          "samples": 31,
+          "p50": 17.7,
+          "p95": 23.5,
+          "min": 16.3,
+          "max": 24.4
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 29.9,
+          "p95": 35.2,
+          "min": 28.4,
+          "max": 35.4
+        },
+        "event_gpu_us": {
+          "samples": 31,
+          "p50": 33.47200155258179,
+          "p95": 105.82400113344193,
+          "min": 27.008000761270523,
+          "max": 238.78400027751923
+        },
+        "gpu_tflops": 1.0024626686064388
+      },
+      "flux_dispatches_including_warmup": 39,
+      "flux_over_cuda_wall_p50": 2.916387959866221,
+      "flux_over_cuda_gpu_p50": 0.7361376331586436
+    },
+    "mm_1024": {
+      "flux": {
+        "return_us": {
+          "samples": 31,
+          "p50": 51.4,
+          "p95": 114.7,
+          "min": 23.0,
+          "max": 137.1
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 487.5,
+          "p95": 542.0,
+          "min": 459.6,
+          "max": 545.3
+        },
+        "timestamp_gpu_us": {
+          "samples": 31,
+          "p50": 397.344,
+          "p95": 399.04,
+          "min": 395.072,
+          "max": 399.232
+        },
+        "gpu_tflops": 5.404595635016509
+      },
+      "cuda": {
+        "return_us": {
+          "samples": 31,
+          "p50": 22.2,
+          "p95": 68.4,
+          "min": 18.2,
+          "max": 98.5
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 252.8,
+          "p95": 294.0,
+          "min": 248.4,
+          "max": 329.1
+        },
+        "event_gpu_us": {
+          "samples": 31,
+          "p50": 257.9520046710968,
+          "p95": 290.912002325058,
+          "min": 246.43200635910034,
+          "max": 306.2080144882202
+        },
+        "gpu_tflops": 8.325128741442276
+      },
+      "flux_dispatches_including_warmup": 39,
+      "flux_over_cuda_wall_p50": 1.9284018987341771,
+      "flux_over_cuda_gpu_p50": 1.540379577614199
+    },
+    "mm_2048": {
+      "flux": {
+        "return_us": {
+          "samples": 31,
+          "p50": 73.5,
+          "p95": 101.0,
+          "min": 45.0,
+          "max": 134.1
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 2991.2,
+          "p95": 3027.7,
+          "min": 2962.4,
+          "max": 3043.9
+        },
+        "timestamp_gpu_us": {
+          "samples": 31,
+          "p50": 2894.336,
+          "p95": 3058.432,
+          "min": 2889.632,
+          "max": 3075.072
+        },
+        "gpu_tflops": 5.935685830532461
+      },
+      "cuda": {
+        "return_us": {
+          "samples": 31,
+          "p50": 30.7,
+          "p95": 104.0,
+          "min": 15.9,
+          "max": 113.3
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 1627.1,
+          "p95": 1687.2,
+          "min": 1582.6,
+          "max": 1712.6
+        },
+        "event_gpu_us": {
+          "samples": 31,
+          "p50": 1628.7360191345215,
+          "p95": 1693.3120489120483,
+          "min": 1618.3359622955322,
+          "max": 1694.5600509643555
+        },
+        "gpu_tflops": 10.547976456693728
+      },
+      "flux_dispatches_including_warmup": 39,
+      "flux_over_cuda_wall_p50": 1.8383627312396287,
+      "flux_over_cuda_gpu_p50": 1.7770442637708679
+    },
+    "add_scalar": {
+      "flux": {
+        "return_us": {
+          "samples": 31,
+          "p50": 58.6,
+          "p95": 77.7,
+          "min": 24.1,
+          "max": 83.5
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 314.9,
+          "p95": 333.6,
+          "min": 289.2,
+          "max": 348.6
+        }
+      },
+      "cuda": {
+        "return_us": {
+          "samples": 31,
+          "p50": 32.4,
+          "p95": 38.9,
+          "min": 11.7,
+          "max": 39.9
+        },
+        "wall_us": {
+          "samples": 31,
+          "p50": 264.8,
+          "p95": 293.8,
+          "min": 242.4,
+          "max": 310.3
+        },
+        "event_gpu_us": {
+          "samples": 31,
+          "p50": 258.14399123191833,
+          "p95": 266.78401231765747,
+          "min": 235.52000522613525,
+          "max": 269.8560059070587
+        }
+      },
+      "flux_dispatches_including_warmup": 39,
+      "flux_over_cuda_wall_p50": 1.1891993957703926
+    }
+  }
+}

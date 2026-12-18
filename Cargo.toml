@@ -1,0 +1,40 @@
+[package]
+name = "fluxcompute"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Native Vulkan compute, fused arrays, and a Rust-like kernel DSL"
+
+[workspace]
+members = ["macros", "crates/fluxcompute-ffi"]
+
+[dependencies]
+ash = "0.38"
+bytemuck = "1.23"
+naga = { version = "27.0.3", features = ["wgsl-in", "spv-out"] }
+num-traits = "0.2"
+pollster = "0.4"
+rand = "0.9"
+spirv = "0.3"
+thiserror = "2"
+fluxcompute-macros = { path = "macros" }
+
+[dev-dependencies]
+libloading = "0.8"
+# Independent baseline used by benches/vector_add.rs.
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "vulkan", "vulkan-portability", "wgsl"] }
+
+[[bench]]
+name = "vector_add"
+harness = false
+
+[[bench]]
+name = "submission_modes"
+harness = false
+
+[[bench]]
+name = "operators"
+harness = false
+
+[profile.release]
+lto = "thin"
