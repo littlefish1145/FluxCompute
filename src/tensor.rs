@@ -458,10 +458,61 @@ impl TensorDesc {
         Ok(())
     }
 
-    /// Copy FP32 gradients into nonoverlapping slices without changing storage identity.
+    /// Copy FP32 gradients into nonoverlapping views or FP16 gradients into contiguous slices.
     pub fn copy_into_view_f32(&self, dst: &Self) -> Result<()> {
         let gpu = self.device();
         gpu.same(dst.device(), "view copy")?;
+        if self.dtype == DType::F16 && dst.dtype == DType::F16 && self.shape == dst.shape {
+            if self.numel == 0 {
+                return Ok(());
+            }
+            if !dst.is_contiguous(MemoryFormat::Contiguous)
+                || self.storage.shares_allocation(&dst.storage)
+            {
+                return Err(argument(
+                    "half copy requires a distinct contiguous destination",
+                ));
+            }
+            let packed = self.packed()?;
+            let src = packed
+                .storage
+                .0
+                .reinterpret::<u32>(packed.storage.len_bytes().div_ceil(4))?;
+            let out = dst
+                .storage
+                .0
+                .reinterpret::<u32>(dst.storage.len_bytes().div_ceil(4))?;
+            // Each invocation owns a whole word, including both partial boundary words.
+            let body = r#"
+                var<push_constant> bounds:vec2<u32>;
+                @group(0) @binding(0) var<storage,read> src:array<u32>;
+                @group(0) @binding(1) var<storage,read_write> dst:array<u32>;
+                fn compute_at(i:u32) {
+                    let word = bounds.x/2u + i;
+                    if word*2u >= bounds.y { return; }
+                    var value = dst[word];
+                    for(var lane=0u; lane<2u; lane++) {
+                        let j = word*2u + lane;
+                        if j>=bounds.x && j<bounds.y {
+                            let k = j-bounds.x;
+                            let bits = (src[k/2u] >> ((k%2u)*16u)) & 65535u;
+                            let shift = lane*16u;
+                            value = (value & ~(65535u << shift)) | (bits << shift);
+                        }
+                    }
+                    dst[word] = value;
+                }
+            "#;
+            let start = dst.storage_offset;
+            let end = start.checked_add(self.numel).ok_or_else(overflow)?;
+            gpu.dispatch(&gpu.linear_kernel(body)?)
+                .bind(0, &src)
+                .bind(1, &out)
+                .push_words(&[gpu_index(start)?, gpu_index(end)?])
+                .workgroups(gpu.linear_grid(end.div_ceil(2) - start / 2)?)
+                .submit()?;
+            return Ok(());
+        }
         if self.shape != dst.shape || self.dtype != DType::F32 || dst.dtype != DType::F32 {
             return Err(argument("view copy requires matching FP32 tensors"));
         }
@@ -1583,7 +1634,8 @@ impl TensorDesc {
         if self.numel == 0 {
             return Ok(());
         }
-        if self.dtype != DType::F32
+        let half_zero = self.dtype == DType::F16 && value.to_bits() == 0 && self.numel % 2 == 0;
+        if !(self.dtype == DType::F32 || half_zero)
             || !self.is_contiguous(MemoryFormat::Contiguous)
             || self.byte_span != (0..self.storage.len_bytes())
         {

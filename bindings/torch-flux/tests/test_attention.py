@@ -92,3 +92,37 @@ class Attention(unittest.TestCase):
             dst[:1, :5].expand(4, 5).copy_(src.to("flux"))
         dst.zero_()
         torch.testing.assert_close(alias.cpu(), torch.zeros_like(src))
+
+    def test_half_slice_copy(self):
+        for start, size in [(0, 1), (1, 4), (2, 5), (3, 513)]:
+            ref = torch.ones(519).half()
+            dst = ref.to("flux")
+            values = torch.randn(size).half()
+            ref[start:start+size] = values
+            dst[start:start+size].copy_(values.to("flux"))
+            torch.testing.assert_close(dst.cpu(), ref, rtol=0, atol=0)
+
+    def test_amp_encoder(self):
+        import copy
+        model = torch.nn.TransformerEncoderLayer(32, 4, 64, dropout=0.,
+            activation=torch.nn.functional.silu, batch_first=True)
+        batches = [(torch.randn(b, n, 32), torch.randn(b, n, 32))
+                   for b, n in [(3, 11), (1, 7), (2, 16)]]
+
+        def train(device):
+            net = copy.deepcopy(model).to(device)
+            opt = torch.optim.SGD(net.parameters(), lr=0.02, foreach=False)
+            trace = []
+            for x, target in batches:
+                opt.zero_grad(set_to_none=True)
+                x, target = x.to(device).requires_grad_(), target.to(device)
+                with torch.autocast("flux", enabled=device == "flux"):
+                    out = net(x)
+                    delta = out - target
+                    loss = (delta * delta).mean()
+                loss.backward()
+                trace.extend([out.detach(), loss.detach(), x.grad, *[p.grad for p in net.parameters()]])
+                opt.step()
+            return [t.detach().cpu() for t in [*trace, *net.parameters()]]
+
+        torch.testing.assert_close(train("flux"), train("cpu"), rtol=0.003, atol=0.001)

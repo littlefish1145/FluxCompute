@@ -344,6 +344,10 @@ at::Tensor binary_scalar_alpha(const at::Tensor& self, const at::Scalar& other, 
 
 template <FluxBinaryOp op>
 at::Tensor binary_tensor_alpha(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+    if (self.scalar_type() == at::kHalf && other.scalar_type() == at::kHalf &&
+        self.device() == other.device()) {
+        return binary_tensor_alpha<op>(self.to(at::kFloat), other.to(at::kFloat), alpha).to(at::kHalf);
+    }
     if (other.device().is_cpu() && other.dim() == 0) {
         return binary_scalar_alpha<op>(self, other.item(), alpha);
     }
@@ -357,6 +361,10 @@ at::Tensor binary_tensor_alpha(const at::Tensor& self, const at::Tensor& other, 
 
 at::Tensor& flux_add_inplace(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
     TORCH_CHECK(full_storage(self), "FluxCompute add_ requires full contiguous storage");
+    if (self.scalar_type() == at::kHalf && other.scalar_type() == at::kHalf &&
+        self.device() == other.device()) {
+        return flux_copy(self, binary_tensor_alpha<FLUX_ADD>(self, other, alpha), false);
+    }
     TORCH_CHECK(self.scalar_type() == at::kFloat, "FluxCompute add_ requires FP32");
     if (other.device().is_cpu() && other.dim() == 0) {
         const auto dst = describe(self);
@@ -758,12 +766,25 @@ TORCH_LIBRARY(flux_compute, ops) {
 #include <ATen/autocast_mode.h>
 
 namespace at::autocast {
+static Tensor flux_amp_linear(const Tensor& input, const Tensor& weight,
+                              const std::optional<Tensor>& bias) {
+    c10::impl::ExcludeDispatchKeyGuard guard(c10::DispatchKey::AutocastPrivateUse1);
+    constexpr auto device = c10::DeviceType::PrivateUse1;
+    const auto dtype = get_autocast_dtype(device);
+    auto x = cached_cast(dtype, input, device);
+    // Allow linear to flatten batch dimensions and use the addmm bias epilogue.
+    if (bias && x.dim() > 2) x = x.contiguous();
+    return at::linear(x, cached_cast(dtype, weight, device), cached_cast(dtype, bias, device));
+}
+
 TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
     KERNEL_PRIVATEUSEONE(mm, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(bmm, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(matmul, lower_precision_fp)
     KERNEL_PRIVATEUSEONE(addmm, lower_precision_fp)
-    KERNEL_PRIVATEUSEONE(linear, lower_precision_fp)
+    m.impl("linear", TORCH_FN(flux_amp_linear));
+    KERNEL_PRIVATEUSEONE(scaled_dot_product_attention, fp32)
+    KERNEL_PRIVATEUSEONE(add, Tensor, promote)
     KERNEL_PRIVATEUSEONE(silu, fp32)
     KERNEL_PRIVATEUSEONE(relu, fp32)
     KERNEL_PRIVATEUSEONE(gelu, fp32)

@@ -188,3 +188,7 @@ RTX 5060 Laptop 的 tests/half.rs 实测创建了三条 pipeline，Rust 工作�
 启用 Vulkan 验证层后 Torch 46 项测试通过。test_half 覆盖四轮 Linear 与 AdamW 的损失、梯度、FP32 参数和两阶矩对照，以及转置和权重复用。相同上下文内第二次 Linear 只需输入转换和 GEMM 两次派发。更新权重后必须重新进入上下文。
 
 tests/bench_amp.py 使用设备常驻输入、no_grad、FP32 输入输出和可精确表示的随机数据，每组先核对 CPU，再预热 10 次并逐次同步测量 30 次。benchmarks/torch-amp.txt 记录首调用派发数、热运行主机调用耗时和同步墙钟，不含主机传输、编译或独立 GPU 时间。RTX 5060 Laptop 上三组开启缓存后的墙钟中位数分别为 146.7、139.9、165.9 微秒，CUDA Eager 为 60.7、57.0、50.3 微秒。前两组主机调用本身已超过 CUDA 同步耗时，下一步需测量转换和矩阵乘之间的独立提交成本，并验证批量提交收益。
+
+### 动态输入 Encoder
+
+AMP 下高秩带偏置的 Linear 先整理为连续布局，复用 addmm。SDPA 在 FP32 下执行已有数学分解，残差加法按类型提升。QKV 反向支持连续半精度切片写入，每个线程负责一个 32 位字并保留边界外的半字。FP16 清零目前要求偶数元素和完整连续存储。test_attention 的 8 项验证层测试通过，包括三步不同形状的单层 SiLU Encoder（dropout=0，SGD）对照 CPU FP32 的输出、输入和参数梯度、最终参数。尚未验证多层和非零 dropout。未融合的同形半精度加法需要四次派发，见 benchmarks/half-add-before.txt。
