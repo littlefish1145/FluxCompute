@@ -545,7 +545,9 @@ impl TensorDesc {
     pub fn activation_backward_f32(&self, saved: &Self, op: UnaryOp) -> Result<Self> {
         self.device().same(saved.device(), "saved activation")?;
         if self.shape != saved.shape {
-            return Err(argument("activation gradient and saved tensor shapes differ"));
+            return Err(argument(
+                "activation gradient and saved tensor shapes differ",
+            ));
         }
         let g = Expr::from(self.packed_f32()?);
         let x = Expr::from(saved.packed_f32()?);
@@ -576,6 +578,95 @@ impl TensorDesc {
             return Err(argument("operator requires FP32"));
         }
         self.packed()?.storage.0.reinterpret(self.numel)
+    }
+
+    /// Reduce the dimensions selected by a bit mask. The result drops these axes.
+    pub fn reduce_axes_f32(&self, mask: u64, mean: bool) -> Result<Self> {
+        let rank = self.shape.len();
+        if rank > 64 || mask == 0 || (rank < 64 && mask >> rank != 0) || self.dtype != DType::F32 {
+            return Err(argument("invalid FP32 reduction mask or dtype"));
+        }
+        let reduced = |axis: usize| mask & (1u64 << axis) != 0;
+        let shape: Vec<_> = self
+            .shape
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &n)| (!reduced(i)).then_some(n))
+            .collect();
+        if shape.is_empty() {
+            return if mean {
+                self.mean_f32()
+            } else {
+                self.sum_f32()
+            };
+        }
+        let rows = element_count(&shape)?;
+        let gpu = self.device();
+        let result: Buffer<f32> = gpu.allocate(rows)?;
+        let output = Self::with_format(
+            StorageHandle::from_buffer(&result)?,
+            shape,
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )?;
+        if rows != 0 && self.numel == 0 {
+            output.fill_f32(if mean { f32::NAN } else { 0.0 })?;
+        }
+        if self.numel != 0 {
+            gpu_index(self.numel)?;
+            let input = self
+                .storage
+                .0
+                .reinterpret::<f32>(self.storage.len_bytes() / 4)?;
+            let mut terms = format!("{}u", gpu_index(self.storage_offset)?);
+            let mut divisors = [1u32; 2];
+            for axis in (0..rank).rev() {
+                let index = usize::from(reduced(axis));
+                let var = ["row", "k"][index];
+                let size = gpu_index(self.shape[axis])?;
+                if size > 1 && self.strides[axis] != 0 {
+                    let stride = gpu_index(self.strides[axis])?;
+                    write!(
+                        terms,
+                        " + (({var} / {}u) % {size}u) * {stride}u",
+                        divisors[index]
+                    )
+                    .unwrap();
+                }
+                divisors[index] = divisors[index].checked_mul(size).ok_or_else(overflow)?;
+            }
+            let count = divisors[1];
+            let width = 1u32 << gpu.max_linear_width().min(256).ilog2();
+            // Interleave adjacent output elements when the reduced axis is strided.
+            let inner_stride = |reduce: bool| {
+                (0..rank)
+                    .rev()
+                    .find(|&i| reduced(i) == reduce && self.shape[i] > 1)
+                    .map(|i| self.strides[i])
+            };
+            let interleave =
+                rows >= 16 && inner_stride(false) == Some(1) && inner_stride(true) != Some(1);
+            let limit = if interleave {
+                (width / 16).max(1)
+            } else {
+                width
+            };
+            let lanes = count.min(limit).next_power_of_two();
+            let source = format!(
+                "const width = {width}u; const lanes = {lanes}u;
+                const interleave = {interleave}; const count = {count}u; const average = {mean};
+                fn offset(row:u32,k:u32)->u32 {{return {terms};}}
+                {}",
+                include_str!("../shaders/reduce_axes.wgsl")
+            );
+            let kernel = gpu.kernel_with(&source, "main", &[])?;
+            gpu.dispatch(&kernel)
+                .bind(0, &input)
+                .bind(1, &result)
+                .workgroups(gpu.grid(rows.div_ceil((width / lanes) as usize))?)
+                .submit()?;
+        }
+        Ok(output)
     }
 
     /// Sum all FP32 elements into a scalar on the same device.

@@ -119,3 +119,27 @@ fn rejects_bad_layouts_and_overflow_before_submitting() -> Result<()> {
     assert_eq!(gpu.stats().submissions, before);
     Ok(())
 }
+
+#[test]
+fn reduce_view_axes_in_one_dispatch() -> Result<()> {
+    let Some(gpu) = gpu()? else { return Ok(()) };
+    let data: Vec<f32> = (0..17 * 65).map(|i| i as f32).collect();
+    let input = TensorDesc::with_format(
+        StorageHandle::from_buffer(&gpu.upload(&data)?)?,
+        vec![17, 65],
+        DType::F32,
+        MemoryFormat::Contiguous,
+    )?;
+    let view = input.transpose(0, 1)?.slice(1, 1..17, 2)?;
+    assert!(view.reduce_axes_f32(4, false).is_err());
+    let start = gpu.stats();
+    let result = view.reduce_axes_f32(2, true)?;
+    assert_eq!(gpu.stats().dispatches - start.dispatches, 1);
+    assert_eq!(result.shape(), [65]);
+    let expected: Vec<f32> = (0..65).map(|i| (8 * 65 + i) as f32).collect();
+    assert_eq!(
+        result.storage().read_bytes()?,
+        bytemuck::cast_slice::<f32, u8>(&expected)
+    );
+    Ok(())
+}

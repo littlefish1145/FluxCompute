@@ -8,6 +8,8 @@
     "f32": ["f32"]
   },
   "operators": [
+    {"schema":"aten::sum.dim_IntList","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, up to 64 dimensions","backward":"unverified","test":"test_axes","performance_case":"bench_axes"},
+    {"schema":"aten::mean.dim","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, up to 64 dimensions","backward":"tested first order dim=1","test":"test_axes","performance_case":null},
     {"schema":"aten::add_.Tensor","mode":"native_gpu","dtype_set":"f32","layout":"full contiguous destination","backward":"unverified","test":"test_add_inplace_alias","performance_case":null},
     {"schema":"aten::silu","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"tested first order","test":"test_activation_gradients","performance_case":"silu"},
     {"schema":"aten::tanh","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"tested first order","test":"test_activation_gradients","performance_case":null},

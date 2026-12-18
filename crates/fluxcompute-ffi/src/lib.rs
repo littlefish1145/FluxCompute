@@ -374,6 +374,27 @@ pub unsafe extern "C" fn flux_unary_f32(
 /// # Safety
 /// The view and output pointer must remain valid during the call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_reduce_axes_f32(
+    op: u32,
+    view: *const FluxView,
+    mask: u64,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let input = unsafe { descriptor(view) }?;
+        if op > 1 {
+            return Err(invalid("unknown reduction operator"));
+        }
+        let result = input.reduce_axes_f32(mask, op == 1)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The view and output pointer must remain valid during the call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_reduce_f32(
     op: u32,
     view: *const FluxView,

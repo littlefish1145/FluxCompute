@@ -28,7 +28,7 @@ with torch.no_grad():
 
 当前支持一个设备 `flux:0`。设备指针是 Windows 保留的不可访问地址，C10 DataPtr 持有对应的 Rust Storage Handle。View 通过同一个 Storage 和以元素为单位的 offset/stride 定位数据。涉及 CPU 的传输由调用者显式发起，未注册算子由 PyTorch Dispatcher 报错。
 
-当前计算路径以 FP32 前向为主。矩阵产品支持二维、非连续输入和不规则边界。Tensor 逐元素算术支持广播。Softmax 支持末轴，`sum` 和 `mean` 支持整张量归约。设备 RNG、通用训练、独立 Stream/Event 和 `torch.compile` 仍待接入。 [已注册的 ATen overload](coverage.json)
+当前计算路径以 FP32 前向为主。矩阵产品支持二维、非连续输入和不规则边界。Tensor 逐元素算术支持广播。Softmax 支持末轴，`sum` 和 `mean` 支持整张量和按维归约。设备 RNG、通用训练、独立 Stream/Event 和 `torch.compile` 仍待接入。 [已注册的 ATen overload](coverage.json)
 
 CUDA 对照使用同一份输入和 `ieee` FP32 矩阵乘法模式。对照脚本分别保存 Eager 墙钟、CUDA Event 与 Vulkan timestamp。 [PyTorch 2.9 的 CUDA 精度设置](https://docs.pytorch.org/docs/2.9/notes/cuda.html#tensorfloat-32-tf32-on-ampere-and-later-devices)
 
@@ -42,6 +42,25 @@ python bindings/torch-flux/tests/bench_operators.py
 
 重新执行 build.ps1 后运行 tests/test_training.py 对应的 unittest。SiLU、Tanh 和 Sigmoid 的一阶反向由 PyTorch Autograd 调用 PrivateUse1，Rust 通过标量表达式生成 Vulkan 内核。非连续输入先在设备上打包。add_.Tensor 对完整连续存储先计算再复制写回，保留别名及版本计数，拒绝非连续目标。
 
-在 PyTorch 2.9.1+cu128 下，22 项 Torch 测试和 21 项 Rust 工作区测试通过。两层无偏置矩阵乘法与 SiLU 组合使用均方误差和 torch.optim.SGD(foreach=False) 迭代五次，与 CPU 对照各步损失和最终权重。尚未验证带偏置训练、混合精度、AdamW 或高阶梯度。
+在 PyTorch 2.9.1+cu128 下，22 项 Torch 测试和 21 项 Rust 工作区测试通过。两层无偏置矩阵乘法与 SiLU 组合使用均方误差和 torch.optim.SGD(foreach=False) 迭代五次，与 CPU 对照各步损失和最终权重。尚未验证混合精度、AdamW 或高阶梯度。
 
 运行 tests/bench_silu.py 测量设备驻留的 4194304 个 FP32 元素，预热 10 次，逐样本同步 30 次。[实测结果](../../benchmarks/torch-silu.txt) 中显式 sigmoid 与乘法共两次调度，端到端 P50 为 248.6 微秒。融合 SiLU 一次调度为 96.3 微秒，PyTorch CUDA Eager 为 42.7 微秒。主机调用分别为 49.9、29.6 和 7.1 微秒。设备独立执行时间与实际显存流量未测，下一步需区分框架开销、内核缓存与设备耗时。
+
+## 按维归约与带偏置训练
+
+FP32 的 sum.dim_IntList 和 mean.dim 支持负轴、多轴、keepdim 及空轴列表。ATen 规范化为最多 64 维的位掩码，TensorDesc 按输出和归约坐标分别生成步幅寻址，保留偏移与零步幅。部分轴非空归约只提交一次 dispatch。整张量走原有分层归约，空归约按输出形状填充零或 NaN。形状和步幅目前参与内核编译，频繁变形场景的编译开销待测。
+
+tests/test_axes.py 验证切片、转置、广播和空维度。两层带偏置 nn.Linear 与 SiLU 使用逐样本均方误差和 SGD 连续训练四步，对照 CPU 的各步损失、所有参数的梯度和最终权重。全套 24 项 Torch 测试与 22 项 Rust 测试通过。仍需验证更多模型、混合精度和优化器。
+
+tests/bench_axes.py 使用同一份设备驻留 FP32 数据，预热 10 次，逐样本同步 30 次。RTX 5060 Laptop 的端到端中位数如下，单位为微秒。所有 Vulkan 数据点均为一次 dispatch。未测设备时间、物理流量和冷启动。
+
+|输入与求和轴|[初版](../../benchmarks/axes-pre.txt)|[采用的交错读取](../../benchmarks/axes-post.txt)|[已撤销的短轴策略](../../benchmarks/axes-final.txt)|CUDA Eager 与交错读取同轮|
+|---|---:|---:|---:|---:|
+|128×1024 轴 0|68.7|86.8|97.0|17.5|
+|128×1024 轴 1|64.2|64.0|66.0|16.7|
+|转置后 1024×128 轴 1|74.4|66.5|98.5|18.5|
+|4096×1024 轴 0|274.3|122.1|127.8|40.8|
+|4096×1024 轴 1|138.3|140.6|142.4|36.6|
+|转置后 1024×4096 轴 1|266.1|131.0|127.2|39.9|
+
+交错读取让邻近线程沿输出的连续维取数。小矩阵轴 0 出现回退，全部样例仍慢于 CUDA。下一步需要分离主机开销与设备耗时，并实测选择分块大小。

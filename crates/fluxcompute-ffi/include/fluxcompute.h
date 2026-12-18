@@ -57,6 +57,7 @@ int32_t flux_gelu_f32(const FluxView *view, uint32_t approximate_tanh, FluxStora
 int32_t flux_binary_f32(uint32_t op, const FluxView *left, const FluxView *right, float alpha, FluxStorage **out);
 int32_t flux_binary_scalar_f32(uint32_t op, const FluxView *view, float scalar, FluxStorage **out);
 int32_t flux_unary_f32(uint32_t op, const FluxView *view, FluxStorage **out);
+int32_t flux_reduce_axes_f32(uint32_t op, const FluxView *view, uint64_t mask, FluxStorage **out);
 int32_t flux_reduce_f32(uint32_t op, const FluxView *view, FluxStorage **out);
 int32_t flux_softmax_f32(const FluxView *view, int64_t dim, FluxStorage **out);
 int32_t flux_device_available(void);

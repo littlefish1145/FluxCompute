@@ -407,6 +407,35 @@ at::Tensor gelu(const at::Tensor& self, c10::string_view approximate) {
     return from_storage(result, self.sizes(), at::kFloat);
 }
 
+template <FluxReduceOp op>
+at::Tensor reduce_axes(const at::Tensor& self, at::OptionalIntArrayRef dims, bool keepdim,
+                       std::optional<at::ScalarType> dtype) {
+    TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() == at::kFloat && dtype.value_or(at::kFloat) == at::kFloat,
+                                "FluxCompute axis reductions require FP32");
+    const auto rank = std::max<int64_t>(1, self.dim());
+    TORCH_CHECK(rank <= 64, "at most 64 dimensions supported");
+    uint64_t mask = 0;
+    if (dims && !dims->empty()) {
+        for (auto axis : *dims) {
+            const auto bit = uint64_t{1} << at::maybe_wrap_dim(axis, rank);
+            TORCH_CHECK(!(mask & bit), "duplicate reduction axis");
+            mask |= bit;
+        }
+    } else {
+        mask = UINT64_MAX >> (64 - rank);
+    }
+    if (self.dim() == 0) return reduce<op>(self, dtype);
+    std::vector<int64_t> shape;
+    for (int64_t i = 0; i < rank; ++i) {
+        if (!(mask & (uint64_t{1} << i))) shape.push_back(self.size(i));
+        else if (keepdim) shape.push_back(1);
+    }
+    const auto input = describe(self);
+    FluxStorage* result = nullptr;
+    check(flux_reduce_axes_f32(op, &input, mask, &result));
+    return from_storage(result, shape, at::kFloat);
+}
+
 at::Tensor flux_softmax(const at::Tensor& self, int64_t dim, bool half_to_float) {
     TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() == at::kFloat && !half_to_float,
                                 "FluxCompute softmax requires FP32 input and output");
@@ -460,6 +489,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("sqrt", TORCH_FN(unary<FLUX_SQRT>));
     ops.impl("sin", TORCH_FN(unary<FLUX_SIN>));
     ops.impl("cos", TORCH_FN(unary<FLUX_COS>));
+    ops.impl("sum.dim_IntList", TORCH_FN(reduce_axes<FLUX_SUM>));
+    ops.impl("mean.dim", TORCH_FN(reduce_axes<FLUX_MEAN>));
     ops.impl("sum", TORCH_FN(reduce<FLUX_SUM>));
     ops.impl("mean", TORCH_FN(reduce<FLUX_MEAN>));
     ops.impl("mm", TORCH_FN(mm));

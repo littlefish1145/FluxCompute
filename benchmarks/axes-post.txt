@@ -1,0 +1,14 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU FP32 warmup=10 samples=30
+device shape axis transpose wall_p50_us wall_p95_us host_p50_us dispatches
+flux (128, 1024) 0 False 86.8 114.2 30.9 1
+cuda (128, 1024) 0 False 17.5 31.1 8.4 None
+flux (128, 1024) 1 False 64.0 90.3 19.7 1
+cuda (128, 1024) 1 False 16.7 34.1 7.5 None
+flux (1024, 128) 1 True 66.5 110.4 25.4 1
+cuda (1024, 128) 1 True 18.5 36.1 9.3 None
+flux (4096, 1024) 0 False 122.1 148.7 29.8 1
+cuda (4096, 1024) 0 False 40.8 55.4 11.9 None
+flux (4096, 1024) 1 False 140.6 157.4 24.2 1
+cuda (4096, 1024) 1 False 36.6 38.8 13.1 None
+flux (1024, 4096) 1 True 131.0 154.7 31.4 1
+cuda (1024, 4096) 1 True 39.9 55.2 11.1 None
