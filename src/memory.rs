@@ -183,7 +183,7 @@ pub struct StorageStats {
 }
 
 pub(crate) struct Pool {
-    budget: u64,
+    pub(crate) budget: u64,
     storage_budget: Option<u64>,
     free: Mutex<Free>,
 }
@@ -246,6 +246,11 @@ impl Pool {
                     )
                 };
                 let buffer = match allocate(free.allocation.reserved_bytes) {
+                    Err(Error::DeviceMemory(_)) if free.allocation.cached_bytes != 0 => {
+                        // A larger idle cache must not starve a differently sized allocation.
+                        free.trim();
+                        allocate(free.allocation.reserved_bytes)?
+                    }
                     Err(Error::Limit { requested, .. })
                         if free.allocation.cached_bytes != 0
                             && self.storage_budget.is_some_and(|budget| {

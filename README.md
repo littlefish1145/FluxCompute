@@ -152,3 +152,9 @@ Windows 上 1000 万个 FP32 元素的 VectorAdd 实测如下。各组预热 5 �
 同轮 Add → Mul → ReLU 的 GPU 时间，融合为 393.70 µs，逐步执行为 786.82 µs。包含分配、主机复制与同步的单次主机上传、回读分别约为 2.17 GB/s、2.67 GB/s。
 
 当前实机验证覆盖 Windows、RTX 5060 Laptop 和 NVIDIA 驱动 610.47。Linux 和 macOS 尚待实机验证，macOS 需要 Vulkan loader 和 Vulkan 1.2 portability 驱动。
+
+### 默认显存池
+
+Gpu::auto() 和 GpuOptions::default() 将空闲缓冲预算设为最大设备本地堆的 1/8，上限 1 GiB，并受显式存储上限约束。该预算不预分配显存。Gpu::pool_budget() 返回实际预算，pool_budget 设为 0 禁用缓存，其他显式值按字节计算，u64::MAX 表示自动。分配报告显存不足时会释放空闲块并重试一次。
+
+在 RTX 5060 Laptop 上用 cargo test --release --test pool_large -- --ignored --nocapture 验证。每次申请 160 MiB 并清零、同步、释放，共 13 次，前 3 次预热。旧上限 128 MiB 下 0 次命中、13 次未命中，端到端 P50 为 80733 微秒。自动配置下 12 次命中、1 次未命中，P50 为 543 微秒，保留 256 MiB 大小类，手动清理后为零。该测试含驱动分配和清零，不代表纯 GPU 带宽。大块测试需要可用显存，单独执行。常规工作区测试 25 项通过。

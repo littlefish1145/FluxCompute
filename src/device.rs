@@ -22,16 +22,31 @@ pub enum PowerPreference {
 
 #[derive(Clone, Debug)]
 pub struct GpuOptions {
+    /// Maximum idle size-class bytes. Zero disables retention. AUTO_POOL_BUDGET
+    /// selects one eighth of the largest device-local heap, capped at 1 GiB.
     pub pool_budget: u64,
     pub pipeline_capacity: usize,
     pub tuning_path: Option<PathBuf>,
     pub power_preference: PowerPreference,
 }
 
+impl GpuOptions {
+    pub const AUTO_POOL_BUDGET: u64 = u64::MAX;
+
+    fn idle_budget(&self, local_heap: u64, storage_limit: Option<u64>) -> u64 {
+        let budget = if self.pool_budget == Self::AUTO_POOL_BUDGET {
+            (local_heap / 8).min(1 << 30)
+        } else {
+            self.pool_budget
+        };
+        budget.min(storage_limit.unwrap_or(u64::MAX))
+    }
+}
+
 impl Default for GpuOptions {
     fn default() -> Self {
         Self {
-            pool_budget: 128 << 20,
+            pool_budget: Self::AUTO_POOL_BUDGET,
             pipeline_capacity: 128,
             tuning_path: None,
             power_preference: PowerPreference::HighPerformance,
@@ -165,12 +180,19 @@ impl Gpu {
 
     fn with_storage_budget(options: GpuOptions, budget: Option<u64>) -> Result<Self> {
         let (core, caps) = open_vulkan(options.power_preference)?;
+        let local_heap = core.memory.memory_heaps[..core.memory.memory_heap_count as usize]
+            .iter()
+            .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|heap| heap.size)
+            .max()
+            .unwrap_or(0);
+        let idle_budget = options.idle_budget(local_heap, budget);
         let tuner = Tuner::new(&caps, options.tuning_path)?;
         Ok(Self(Arc::new(Inner {
             core: Arc::new(core),
             queue: Mutex::new(QueueState::default()),
             caps,
-            pool: Arc::new(Pool::new(options.pool_budget, budget)),
+            pool: Arc::new(Pool::new(idle_budget, budget)),
             cache: Mutex::new(Cache::new(options.pipeline_capacity)),
             tuner: Mutex::new(tuner),
             submissions: 0.into(),
@@ -185,6 +207,11 @@ impl Gpu {
 
     pub fn capabilities(&self) -> &Capabilities {
         &self.0.caps
+    }
+
+    /// Effective idle-buffer budget after device selection. This does not reserve memory.
+    pub fn pool_budget(&self) -> u64 {
+        self.0.pool.budget
     }
 
     pub fn storage_stats(&self) -> StorageStats {
@@ -426,4 +453,22 @@ fn open_vulkan(preference: PowerPreference) -> Result<(Core, Capabilities)> {
         _instance: owner,
     };
     Ok((core, caps))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::GpuOptions;
+
+    #[test]
+    fn resolve_idle_budget() {
+        let mut opts = GpuOptions::default();
+        assert_eq!(opts.idle_budget(512 << 20, None), 64 << 20);
+        assert_eq!(opts.idle_budget(4 << 30, None), 512 << 20);
+        assert_eq!(opts.idle_budget(24 << 30, None), 1 << 30);
+        assert_eq!(opts.idle_budget(8 << 30, Some(32 << 20)), 32 << 20);
+        opts.pool_budget = 0;
+        assert_eq!(opts.idle_budget(8 << 30, None), 0);
+        opts.pool_budget = 12345;
+        assert_eq!(opts.idle_budget(8 << 30, None), 12345);
+    }
 }
