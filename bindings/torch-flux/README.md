@@ -64,3 +64,20 @@ tests/bench_axes.py 使用同一份设备驻留 FP32 数据，预热 10 次，�
 |转置后 1024×4096 轴 1|266.1|131.0|127.2|39.9|
 
 交错读取让邻近线程沿输出的连续维取数。小矩阵轴 0 出现回退，全部样例仍慢于 CUDA。下一步需要分离主机开销与设备耗时，并实测选择分块大小。
+
+## LayerNorm 与 Softmax 梯度
+
+新增 FP32 native_layer_norm、native_layer_norm_backward 和 _softmax_backward_data。仿射 LayerNorm 前向和末轴 Softmax 反向共用行归约模板。每个工作组处理一行，LayerNorm 使用两遍中心化方差计算并保存均值与标准差倒数。融合要求非空、连续且覆盖完整存储，仿射路径还要求权重、偏置和六个存储绑定。其余布局及 LayerNorm 反向由已有 Vulkan 原语组合。没有引入 CPU 回退。
+
+在 RTX 5060 Laptop 和 PyTorch 2.9.1+cu128 上，tests/bench_norm.py 对驻留 FP32 输入预热 10 次，逐样本同步 30 次。下表为端到端 P50 微秒。CPU 参考验证在计时外完成。[组合路径记录](../../benchmarks/norm-composed.txt)和[融合路径记录](../../benchmarks/norm-fused.txt)包含 P95、主机调用时间和 Vulkan 调度数。
+
+|操作|形状|组合|融合|同轮 CUDA Eager|
+|---|---|---:|---:|---:|
+|LayerNorm 前向|1024×128|229.3|91.0|23.9|
+|LayerNorm 前向|1024×1024|273.8|114.9|38.4|
+|Softmax 反向|1024×128|126.9|81.0|23.2|
+|Softmax 反向|1024×1024|169.0|101.6|41.0|
+
+前向归一化从 9 次调度减少到 1 次，Softmax 反向从 4 次减少到 1 次。四组均慢于 CUDA。设备时间、显存流量和冷启动尚未分离，后续需测行宽调度与主机提交开销。
+
+28 项 Torch 测试和 22 项 Rust 测试通过。tests/test_norm.py 对照 CPU 验证非连续视图、空批次、多维归一化、仿射参数梯度和宽行。Linear、LayerNorm、SiLU、Linear、Softmax 组合网络用加权输出均值训练三步，比较每步损失、各参数梯度和最终参数。尚未验证混合精度、极端动态范围和二阶导数。

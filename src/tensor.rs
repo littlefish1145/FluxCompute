@@ -824,6 +824,123 @@ impl TensorDesc {
         )
     }
 
+    fn row_kernel(&self, cols: usize, body: &str) -> Result<crate::Kernel> {
+        let gpu = self.device();
+        let max = 1u32 << gpu.max_linear_width().min(256).ilog2();
+        let cols = gpu_index(cols)?;
+        let lanes = cols.min(max).next_power_of_two();
+        gpu.kernel_with(
+            &format!("{}\n{body}", include_str!("../shaders/row_map_reduce.wgsl")),
+            "main",
+            &[("lanes", lanes.into()), ("cols", cols.into())],
+        )
+    }
+
+    /// Fused last-axis softmax VJP for nonempty rows.
+    pub fn softmax_vjp_f32(&self, grad: &Self) -> Result<StorageHandle> {
+        self.device().same(grad.device(), "softmax gradient")?;
+        if self.shape != grad.shape || self.numel == 0 {
+            return Err(argument("invalid softmax gradient shape"));
+        }
+        let cols = self.shape.last().copied().unwrap_or(1);
+        let y = self.packed_f32()?;
+        let g = grad.packed_f32()?;
+        let gpu = self.device();
+        let out: Buffer<f32> = gpu.allocate(self.numel)?;
+        let kernel = self.row_kernel(
+            cols,
+            r#"
+            @group(0) @binding(0) var<storage,read> y:array<f32>;
+            @group(0) @binding(1) var<storage,read> g:array<f32>;
+            @group(0) @binding(2) var<storage,read_write> out:array<f32>;
+            fn map_value(i:u32)->f32 { return g[i]*y[i]; }
+            fn finalize(lane:u32,row:u32,base:u32,total:f32)->f32 { return total; }
+            fn transform(i:u32,j:u32,total:f32)->f32 { return y[i]*(g[i]-total); }
+        "#,
+        )?;
+        gpu.dispatch(&kernel)
+            .bind(0, &y)
+            .bind(1, &g)
+            .bind(2, &out)
+            .workgroups(gpu.grid(self.numel / cols)?)
+            .submit()?;
+        StorageHandle::from_buffer(&out)
+    }
+
+    /// Two-pass affine normalization over a nonempty trailing shape.
+    pub fn affine_norm_f32(
+        &self,
+        weight: &Self,
+        bias: &Self,
+        eps: f32,
+    ) -> Result<[StorageHandle; 3]> {
+        let gpu = self.device();
+        gpu.same(weight.device(), "normalization weight")?;
+        gpu.same(bias.device(), "normalization bias")?;
+        if weight.shape != bias.shape
+            || weight.shape.is_empty()
+            || !self.shape.ends_with(&weight.shape)
+            || self.numel == 0
+            || !eps.is_finite()
+            || gpu
+                .capabilities()
+                .limits
+                .max_storage_buffers_per_shader_stage
+                < 6
+        {
+            return Err(argument(
+                "invalid affine normalization arguments or device limits",
+            ));
+        }
+        let cols = weight.numel;
+        let rows = self.numel / cols;
+        let x = self.packed_f32()?;
+        let w = weight.packed_f32()?;
+        let b = bias.packed_f32()?;
+        let out: Buffer<f32> = gpu.allocate(self.numel)?;
+        let mean: Buffer<f32> = gpu.allocate(rows)?;
+        let inv: Buffer<f32> = gpu.allocate(rows)?;
+        let body = r#"
+            @group(0) @binding(0) var<storage,read> x:array<f32>;
+            @group(0) @binding(1) var<storage,read> weight:array<f32>;
+            @group(0) @binding(2) var<storage,read> bias:array<f32>;
+            @group(0) @binding(3) var<storage,read_write> out:array<f32>;
+            @group(0) @binding(4) var<storage,read_write> means:array<f32>;
+            @group(0) @binding(5) var<storage,read_write> invs:array<f32>;
+            fn map_value(i:u32)->f32 { return x[i]; }
+            fn finalize(lane:u32,row:u32,base:u32,total:f32)->vec2<f32> {
+                let m=total/f32(cols);
+                var sq=0.0;
+                for(var j=lane;j<cols;j+=lanes) {
+                    let d=x[base+j]-m;
+                    sq+=d*d;
+                }
+                let inv=1.0/sqrt(row_sum(lane,sq)/f32(cols)+bitcast<f32>(EPS_BITS));
+                if lane==0u { means[row]=m; invs[row]=inv; }
+                return vec2<f32>(m,inv);
+            }
+            fn transform(i:u32,j:u32,s:vec2<f32>)->f32 {
+                return (x[i]-s.x)*s.y*weight[j]+bias[j];
+            }
+        "#
+        .replace("EPS_BITS", &format!("{}u", eps.to_bits()));
+        let kernel = self.row_kernel(cols, &body)?;
+        gpu.dispatch(&kernel)
+            .bind(0, &x)
+            .bind(1, &w)
+            .bind(2, &b)
+            .bind(3, &out)
+            .bind(4, &mean)
+            .bind(5, &inv)
+            .workgroups(gpu.grid(rows)?)
+            .submit()?;
+        Ok([
+            StorageHandle::from_buffer(&out)?,
+            StorageHandle::from_buffer(&mean)?,
+            StorageHandle::from_buffer(&inv)?,
+        ])
+    }
+
     /// Apply stable FP32 softmax independently to each last-dimension row.
     pub fn softmax_f32(&self, dim: i64) -> Result<Self> {
         let rank = i64::try_from(self.shape.len().max(1)).map_err(|_| overflow())?;

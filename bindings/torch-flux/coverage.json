@@ -8,6 +8,9 @@
     "f32": ["f32"]
   },
   "operators": [
+    {"schema":"aten::native_layer_norm","mode":"native_gpu","dtype_set":"f32","layout":"trailing axes, fused full contiguous affine or device decomposition","backward":"tested first order","test":"test_layer_norm","performance_case":"bench_norm"},
+    {"schema":"aten::native_layer_norm_backward","mode":"native_gpu","dtype_set":"f32","layout":"trailing axes, device decomposition","backward":"unverified","test":"test_fused_rows","performance_case":null},
+    {"schema":"aten::_softmax_backward_data","mode":"native_gpu","dtype_set":"f32","layout":"last axis, fused contiguous or device decomposition","backward":"unverified","test":"test_softmax_gradient","performance_case":"bench_norm"},
     {"schema":"aten::sum.dim_IntList","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, up to 64 dimensions","backward":"unverified","test":"test_axes","performance_case":"bench_axes"},
     {"schema":"aten::mean.dim","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, up to 64 dimensions","backward":"tested first order dim=1","test":"test_axes","performance_case":null},
     {"schema":"aten::add_.Tensor","mode":"native_gpu","dtype_set":"f32","layout":"full contiguous destination","backward":"unverified","test":"test_add_inplace_alias","performance_case":null},
@@ -47,7 +50,7 @@
     {"schema":"aten::mm","mode":"native_gpu","dtype_set":"f32","layout":"rank two, contiguous or nonnegative strides","backward":"unverified","test":"test_register_tiling_edges","performance_case":"mm_{256,1024,2048}"},
     {"schema":"aten::addmm","mode":"native_gpu","dtype_set":"f32","layout":"rank-two operands and broadcastable bias","backward":"unverified","test":"test_addmm_scalar_factors_and_ignored_bias","performance_case":null},
     {"schema":"aten::gelu","mode":"native_gpu","dtype_set":"f32","layout":"contiguous or nonnegative strides, none/tanh","backward":"unverified","test":"test_matmul_and_gelu_match_cpu","performance_case":null},
-    {"schema":"aten::_softmax","mode":"native_gpu","dtype_set":"f32","layout":"last axis, including scalar and strided inputs","backward":"unverified","test":"test_strided_batched_odd_and_wide_rows","performance_case":null},
+    {"schema":"aten::_softmax","mode":"native_gpu","dtype_set":"f32","layout":"last axis, including scalar and strided inputs","backward":"tested first order","test":"test_strided_batched_odd_and_wide_rows","performance_case":null},
     {"schema":"aten::fill_.Scalar","mode":"native_gpu","dtype_set":"f32","layout":"contiguous whole storage","backward":"unverified","test":"test_matmul_and_gelu_match_cpu","performance_case":null}
   ]
 }

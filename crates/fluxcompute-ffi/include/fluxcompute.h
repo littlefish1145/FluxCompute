@@ -59,6 +59,8 @@ int32_t flux_binary_scalar_f32(uint32_t op, const FluxView *view, float scalar, 
 int32_t flux_unary_f32(uint32_t op, const FluxView *view, FluxStorage **out);
 int32_t flux_reduce_axes_f32(uint32_t op, const FluxView *view, uint64_t mask, FluxStorage **out);
 int32_t flux_reduce_f32(uint32_t op, const FluxView *view, FluxStorage **out);
+int32_t flux_affine_norm_f32(const FluxView *x, const FluxView *w, const FluxView *b, float eps, FluxStorage *(*out)[3]);
+int32_t flux_softmax_vjp_f32(const FluxView *y, const FluxView *g, FluxStorage **out);
 int32_t flux_softmax_f32(const FluxView *view, int64_t dim, FluxStorage **out);
 int32_t flux_device_available(void);
 int32_t flux_device_initialized(void);

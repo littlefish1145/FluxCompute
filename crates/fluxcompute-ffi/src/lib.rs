@@ -414,7 +414,55 @@ pub unsafe extern "C" fn flux_reduce_f32(
 }
 
 /// # Safety
-/// The input view must be valid and `out` must point to a writable storage pointer.
+/// Views and writable storage pointer must be valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_softmax_vjp_f32(
+    y: *const FluxView,
+    g: *const FluxView,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let output = unsafe { output(out) }?;
+        let y = unsafe { descriptor(y) }?;
+        let g = unsafe { descriptor(g) }?;
+        *output = Box::into_raw(Box::new(y.softmax_vjp_f32(&g)?));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Views must be valid and out must address three writable storage pointers.
+/// Null outputs on success request the generic decomposition.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_affine_norm_f32(
+    x: *const FluxView,
+    w: *const FluxView,
+    b: *const FluxView,
+    eps: f32,
+    out: *mut [*mut StorageHandle; 3],
+) -> i32 {
+    boundary(|| {
+        let outputs = unsafe { output(out) }?;
+        *outputs = [std::ptr::null_mut(); 3];
+        let x = unsafe { descriptor(x) }?;
+        let limits = &x.device().capabilities().limits;
+        if limits.max_storage_buffers_per_shader_stage < 6
+            || limits.max_bindings_per_bind_group < 6
+            || !eps.is_finite()
+        {
+            return Ok(());
+        }
+        let w = unsafe { descriptor(w) }?;
+        let b = unsafe { descriptor(b) }?;
+        *outputs = x
+            .affine_norm_f32(&w, &b, eps)?
+            .map(|s| Box::into_raw(Box::new(s)));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The input view and output pointer must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_softmax_f32(
     view: *const FluxView,

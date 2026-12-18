@@ -436,6 +436,96 @@ at::Tensor reduce_axes(const at::Tensor& self, at::OptionalIntArrayRef dims, boo
     return from_storage(result, shape, at::kFloat);
 }
 
+using OptionalTensor = std::optional<at::Tensor>;
+using NormResult = std::tuple<at::Tensor, at::Tensor, at::Tensor>;
+
+std::vector<int64_t> norm_axes(const at::Tensor& x, c10::SymIntArrayRef normalized,
+                               const OptionalTensor& weight, const OptionalTensor& bias) {
+    TORCH_CHECK_NOT_IMPLEMENTED(x.scalar_type() == at::kFloat, "FluxCompute LayerNorm requires FP32");
+    TORCH_CHECK(!normalized.empty() && normalized.size() <= x.sizes().size(),
+                "invalid normalized_shape rank");
+    const auto first = x.dim() - static_cast<int64_t>(normalized.size());
+    const auto shape = x.sizes().slice(first);
+    std::vector<int64_t> dims;
+    for (int64_t i = first; i < x.dim(); ++i) {
+        TORCH_CHECK(x.size(i) == normalized[i-first].expect_int(), "normalized_shape mismatch");
+        dims.push_back(i);
+    }
+    for (auto param : {&weight, &bias}) {
+        if (*param && (*param)->defined()) {
+            TORCH_CHECK((*param)->sizes() == shape && (*param)->device() == x.device() &&
+                        (*param)->scalar_type() == at::kFloat, "invalid LayerNorm affine parameter");
+        }
+    }
+    return dims;
+}
+
+NormResult flux_layer_norm(const at::Tensor& x, c10::SymIntArrayRef normalized,
+                           const OptionalTensor& weight, const OptionalTensor& bias, double eps) {
+    auto dims = norm_axes(x, normalized, weight, bias);
+    if (x.numel() && full_storage(x) && weight && weight->defined() && full_storage(*weight) &&
+        bias && bias->defined() && full_storage(*bias)) {
+        const auto input = describe(x), w = describe(*weight), b = describe(*bias);
+        auto stats = x.sizes().vec();
+        for (auto i : dims) stats[i] = 1;
+        FluxStorage* results[3] = {};
+        check(flux_affine_norm_f32(&input, &w, &b, static_cast<float>(eps), &results));
+        if (results[0]) {
+            StorageOwner m(results[1], flux_storage_free), r(results[2], flux_storage_free);
+            return {from_storage(results[0], x.sizes(), at::kFloat),
+                    from_storage(m.release(), stats, at::kFloat),
+                    from_storage(r.release(), stats, at::kFloat)};
+        }
+    }
+    auto mean = x.mean(dims, true);
+    auto centered = x - mean;
+    auto variance = (centered * centered).mean(dims, true);
+    auto rstd = at::rsqrt(variance + eps);
+    auto out = centered * rstd;
+    if (weight && weight->defined()) out = out * *weight;
+    if (bias && bias->defined()) out = out + *bias;
+    return {out, mean, rstd};
+}
+
+NormResult flux_layer_norm_backward(const at::Tensor& grad, const at::Tensor& x,
+        c10::SymIntArrayRef normalized, const at::Tensor& mean, const at::Tensor& rstd,
+        const OptionalTensor& weight, const OptionalTensor& bias, std::array<bool,3> mask) {
+    auto dims = norm_axes(x, normalized, weight, bias);
+    auto stats = x.sizes().vec();
+    for (auto i : dims) stats[i] = 1;
+    TORCH_CHECK(grad.sizes() == x.sizes() && mean.sizes() == stats && rstd.sizes() == stats,
+                "invalid LayerNorm backward shape");
+    std::vector<int64_t> outer;
+    for (int64_t i = 0; i < dims.front(); ++i) outer.push_back(i);
+    auto sum_outer = [&](const at::Tensor& t) {
+        return outer.empty() ? t.clone() : t.sum(outer);
+    };
+    at::Tensor dx, dw, db, unit;
+    if (mask[0] || mask[1]) unit = (x - mean) * rstd;
+    if (mask[0]) {
+        auto g = weight && weight->defined() ? grad * *weight : grad;
+        dx = (g - g.mean(dims, true) - unit * (g * unit).mean(dims, true)) * rstd;
+    }
+    if (mask[1] && weight && weight->defined()) dw = sum_outer(grad * unit);
+    if (mask[2] && bias && bias->defined()) db = sum_outer(grad);
+    return {dx, dw, db};
+}
+
+at::Tensor flux_softmax_backward(const at::Tensor& grad, const at::Tensor& out,
+                                 int64_t dim, at::ScalarType dtype) {
+    TORCH_CHECK_NOT_IMPLEMENTED(dtype == at::kFloat && grad.scalar_type() == dtype &&
+                                out.scalar_type() == dtype, "FluxCompute softmax backward requires FP32");
+    TORCH_CHECK(grad.sizes() == out.sizes(), "softmax gradient shape mismatch");
+    if (out.numel() && full_storage(grad) && full_storage(out) &&
+        (dim == -1 || dim == std::max<int64_t>(1, out.dim()) - 1)) {
+        const auto y = describe(out), g = describe(grad);
+        FluxStorage* result = nullptr;
+        check(flux_softmax_vjp_f32(&y, &g, &result));
+        return from_storage(result, out.sizes(), at::kFloat);
+    }
+    return out * (grad - (grad * out).sum({dim}, true));
+}
+
 at::Tensor flux_softmax(const at::Tensor& self, int64_t dim, bool half_to_float) {
     TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() == at::kFloat && !half_to_float,
                                 "FluxCompute softmax requires FP32 input and output");
@@ -496,6 +586,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("mm", TORCH_FN(mm));
     ops.impl("addmm", TORCH_FN(addmm));
     ops.impl("gelu", TORCH_FN(gelu));
+    ops.impl("native_layer_norm", TORCH_FN(flux_layer_norm));
+    ops.impl("native_layer_norm_backward", TORCH_FN(flux_layer_norm_backward));
+    ops.impl("_softmax_backward_data", TORCH_FN(flux_softmax_backward));
     ops.impl("_softmax", TORCH_FN(flux_softmax));
     ops.impl("fill_.Scalar", TORCH_FN(fill));
 }

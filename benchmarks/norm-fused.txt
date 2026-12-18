@@ -1,0 +1,10 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU FP32 warmup=10 samples=30
+device op shape wall_p50_us wall_p95_us host_p50_us dispatches
+flux softmax_backward (1024, 128) 81.0 110.4 25.4 1
+flux layer_norm (1024, 128) 91.0 112.2 36.0 1
+cuda softmax_backward (1024, 128) 23.2 32.8 14.2 None
+cuda layer_norm (1024, 128) 23.9 28.4 9.9 None
+flux softmax_backward (1024, 1024) 101.6 150.0 40.3 1
+flux layer_norm (1024, 1024) 114.9 140.2 44.5 1
+cuda softmax_backward (1024, 1024) 41.0 60.6 15.3 None
+cuda layer_norm (1024, 1024) 38.4 40.2 15.7 None
