@@ -36,7 +36,7 @@ class VulkanReductionTest(unittest.TestCase):
             cpu = torch.tensor(values)
             self.assert_reductions(cpu, cpu.to("flux"))
 
-    def test_rejects_non_fp32_dtypes(self):
+    def test_reduction_dtypes(self):
         flux = torch.ones(3, dtype=torch.float32).to("flux")
         half_flux = torch.ones(3, dtype=torch.float16).to("flux")
         for operation in (torch.sum, torch.mean):
@@ -44,7 +44,11 @@ class VulkanReductionTest(unittest.TestCase):
                 with self.assertRaises(NotImplementedError):
                     operation(flux, dtype=torch.float64)
                 with self.assertRaises(NotImplementedError):
-                    operation(half_flux, dtype=torch.float32)
+                    operation(half_flux, dtype=torch.float64)
+                for dtype in (torch.float16, torch.float32):
+                    cpu = torch.randn(7, 17).half()
+                    actual = operation(cpu.to("flux").T, dtype=dtype)
+                    torch.testing.assert_close(actual.cpu(), operation(cpu.T, dtype=dtype))
 
 
 if __name__ == "__main__":

@@ -180,3 +180,11 @@ RTX 5060 Laptop 的 tests/half.rs 实测创建了三条 pipeline，Rust 工作�
 同一 Flux 设备内支持 FP32 和 FP16 间的 half()、float() 与匹配形状的 copy_，目标需要完整连续存储。FP16 按轴 sum/mean 在设备上提升至 FP32 做归约，默认转回 FP16，也可指定 FP32 输出。tests/test_half.py 验证奇数尾部、切片、非有限值和带偏置线性层四步 AdamW。训练中用 FP32 主参数、FP16 GEMM 输入和输出、FP32 累加、FP32 损失及优化器状态，每步核对损失与参数梯度，末步核对参数和两个矩估计。该路径需要显式转换，未接入自动混合精度、梯度缩放或 BF16。验证层下 45 项 Torch 和 27 项 Rust 测试通过，另有独立大块显存测试。
 
 [显式转换基准](../../benchmarks/torch-mixed.txt)包含每次前向的输入、权重、偏置和输出四次转换及一次 addmm。RTX 5060 Laptop，10 次预热、30 次同步测量。32×64×32 的端到端 P50 是 222.1 微秒，CUDA Eager 为 89.8 微秒。128×512×512 是 216.2 和 66.9 微秒。后续可通过权重版本检查复用转换结果，并将输出转换并入写回。未测转化缓存收益。
+
+## PyTorch 自动混合精度
+
+在支持 FP16 存储的设备上，将前向放进 `with torch.autocast("flux"):`，在上下文外反传和更新参数。AutocastPrivateUse1 为 linear、mm、addmm、matmul、bmm 选择 FP16，沿用底层算子的布局和维度限制。SiLU、ReLU、GELU 和 LayerNorm 提升到 FP32，softmax、sum、mean 默认指定 FP32 输出。其余操作沿用原有分发，可能拒绝半精度输入。未验证 GradScaler、BF16 和完整 Transformer 混合精度训练。全量半精度归约先转换为 FP32，仍需中间缓冲。
+
+启用 Vulkan 验证层后 Torch 46 项测试通过。test_half 覆盖四轮 Linear 与 AdamW 的损失、梯度、FP32 参数和两阶矩对照，以及转置和权重复用。相同上下文内第二次 Linear 只需输入转换和 GEMM 两次派发。更新权重后必须重新进入上下文。
+
+tests/bench_amp.py 使用设备常驻输入、no_grad、FP32 输入输出和可精确表示的随机数据，每组先核对 CPU，再预热 10 次并逐次同步测量 30 次。benchmarks/torch-amp.txt 记录首调用派发数、热运行主机调用耗时和同步墙钟，不含主机传输、编译或独立 GPU 时间。RTX 5060 Laptop 上三组开启缓存后的墙钟中位数分别为 146.7、139.9、165.9 微秒，CUDA Eager 为 60.7、57.0、50.3 微秒。前两组主机调用本身已超过 CUDA 同步耗时，下一步需测量转换和矩阵乘之间的独立提交成本，并验证批量提交收益。

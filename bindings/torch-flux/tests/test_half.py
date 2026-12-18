@@ -53,14 +53,18 @@ class HalfGemm(unittest.TestCase):
         import copy
         model = torch.nn.Linear(64, 32)
         batches = [(torch.randn(32, 64), torch.randn(32, 32)) for _ in range(4)]
-        def train(device):
+        def train(device, amp=False):
             layer = copy.deepcopy(model).to(device)
             opt = torch.optim.AdamW(layer.parameters(), lr=0.001, foreach=False, fused=False)
             trace = []
             for features, target in batches:
                 opt.zero_grad(set_to_none=True)
-                pred = torch.nn.functional.linear(features.to(device).half(),
-                    layer.weight.half(), layer.bias.half()).float()
+                if amp:
+                    with torch.autocast(device):
+                        pred = layer(features.to(device)).float()
+                else:
+                    pred = torch.nn.functional.linear(features.to(device).half(),
+                        layer.weight.half(), layer.bias.half()).float()
                 delta = pred - target.to(device)
                 loss = (delta * delta).mean()
                 loss.backward()
@@ -69,4 +73,25 @@ class HalfGemm(unittest.TestCase):
             for param in layer.parameters():
                 trace.extend([param.detach(), opt.state[param]["exp_avg"], opt.state[param]["exp_avg_sq"]])
             return [v.cpu() for v in trace]
-        torch.testing.assert_close(train("flux"), train("cpu"), rtol=2e-3, atol=4e-5)
+        expected = train("cpu")
+        for amp in (False, True):
+            torch.testing.assert_close(train("flux", amp), expected, rtol=2e-3, atol=4e-5)
+
+    def test_autocast(self):
+        x = torch.randn(17, 64).to("flux")
+        layer = torch.nn.Linear(64, 32).to("flux")
+        with torch.autocast("flux"):
+            y = layer(x)
+            self.assertEqual(y.dtype, torch.float16)
+            before = torch_flux.memory_stats()["dispatches"]
+            layer(x)
+            self.assertEqual(torch_flux.memory_stats()["dispatches"] - before, 2)
+            self.assertEqual(y.mean().dtype, torch.float32)
+            self.assertEqual(y.sum(dtype=torch.float16).dtype, torch.float16)
+            self.assertEqual(y.softmax(-1).dtype, torch.float32)
+            self.assertEqual(torch.nn.functional.silu(y).dtype, torch.float32)
+            product = torch.mm(x, layer.weight.T)
+            self.assertEqual(product.dtype, torch.float16)
+        expected = x.cpu().half() @ layer.weight.detach().cpu().half().T
+        torch.testing.assert_close(product.detach().cpu(), expected, rtol=0.002, atol=1e-4)
+        self.assertEqual(layer(x).dtype, torch.float32)

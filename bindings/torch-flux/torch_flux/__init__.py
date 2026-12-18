@@ -50,3 +50,6 @@ def memory_stats():
     return dict(allocated_bytes=allocated, reserved_bytes=reserved,
                 dispatches=dispatches, submissions=submissions)
 
+
+def get_amp_supported_dtype():
+    return [torch.float16]

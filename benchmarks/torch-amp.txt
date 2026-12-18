@@ -1,0 +1,14 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU warmup=10 samples=30
+device op shape wall_p50_us wall_p95_us host_p50_us first_dispatches
+flux linear_64x32_cache=False (32, 64) 241.0 374.2 195.8 5
+flux linear_64x32_cache=True (32, 64) 146.7 227.8 98.1 5
+cuda linear_64x32_cache=False (32, 64) 90.3 146.1 83.0 None
+cuda linear_64x32_cache=True (32, 64) 60.7 71.7 54.5 None
+flux linear_65x31_cache=False (127, 65) 195.5 280.4 143.1 5
+flux linear_65x31_cache=True (127, 65) 139.9 208.2 89.4 5
+cuda linear_65x31_cache=False (127, 65) 71.8 77.8 63.5 None
+cuda linear_65x31_cache=True (127, 65) 57.0 111.5 48.8 None
+flux linear_512x512_cache=False (128, 512) 205.0 291.0 130.0 5
+flux linear_512x512_cache=True (128, 512) 165.9 218.4 88.0 5
+cuda linear_512x512_cache=False (128, 512) 66.5 75.8 54.9 None
+cuda linear_512x512_cache=True (128, 512) 50.3 62.7 40.1 None

@@ -265,6 +265,13 @@ at::Tensor& flux_copy(at::Tensor& dst, const at::Tensor& src, bool /*non_blockin
     TORCH_CHECK(dst.sizes() == src.sizes(), "FluxCompute copy requires matching shapes");
     if (dst.device().type() == device_type && src.device().type() == device_type &&
         dst.scalar_type() != src.scalar_type()) {
+        // _to_copy preserves dense transposes. Convert in physical order.
+        if (!dst.is_contiguous() && dst.is_non_overlapping_and_dense() &&
+            dst.strides() == src.strides()) {
+            auto flat = dst.as_strided({dst.numel()}, {1});
+            flux_copy(flat, src.as_strided({src.numel()}, {1}), false);
+            return dst;
+        }
         auto source = describe(src), dest = describe(dst);
         check(flux_cast_float(&source, &dest));
         return dst;
@@ -428,6 +435,12 @@ at::Tensor unary(const at::Tensor& self) {
 }
 template <FluxReduceOp op>
 at::Tensor reduce(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
+    if (self.scalar_type() == at::kHalf) {
+        TORCH_CHECK_NOT_IMPLEMENTED(!dtype || *dtype == at::kHalf || *dtype == at::kFloat,
+                                    "FP16 reductions require FP16 or FP32 output");
+        auto result = reduce<op>(self.contiguous().to(at::kFloat), at::kFloat);
+        return result.to(dtype.value_or(at::kHalf));
+    }
     TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() == at::kFloat &&
                                 dtype.value_or(at::kFloat) == at::kFloat,
                                 "FluxCompute sum and mean require FP32 input and output");
@@ -740,4 +753,30 @@ TORCH_LIBRARY(flux_compute, ops) {
     ops.def("synchronize() -> ()", TORCH_FN(synchronize));
     ops.def("stats() -> (int, int, int, int)", TORCH_FN(device_stats));
     ops.def("mm_profiled(Tensor left, Tensor right) -> (Tensor, int)", TORCH_FN(mm_profiled));
+}
+
+#include <ATen/autocast_mode.h>
+
+namespace at::autocast {
+TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
+    KERNEL_PRIVATEUSEONE(mm, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(bmm, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(matmul, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(addmm, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(linear, lower_precision_fp)
+    KERNEL_PRIVATEUSEONE(silu, fp32)
+    KERNEL_PRIVATEUSEONE(relu, fp32)
+    KERNEL_PRIVATEUSEONE(gelu, fp32)
+    KERNEL_PRIVATEUSEONE(layer_norm, fp32)
+    KERNEL_PRIVATEUSEONE(native_layer_norm, fp32)
+    KERNEL_PRIVATEUSEONE(softmax, int, fp32_set_opt_dtype)
+    KERNEL_PRIVATEUSEONE(sum, fp32_set_opt_dtype)
+    KERNEL_PRIVATEUSEONE(sum, dim_IntList, fp32_set_opt_dtype)
+    KERNEL_PRIVATEUSEONE(mean, fp32_set_opt_dtype)
+    KERNEL_PRIVATEUSEONE(mean, dim, fp32_set_opt_dtype)
+}
+} // namespace at::autocast
+
+TORCH_LIBRARY_IMPL(_, AutocastPrivateUse1, m) {
+    m.fallback(torch::CppFunction::makeFallthrough());
 }
