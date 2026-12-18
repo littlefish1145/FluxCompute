@@ -354,7 +354,15 @@ fn main() -> BenchResult<()> {
         &gpu, &mut rows, "reduction", "gpu.sum", Some(Work::Bytes(element_bytes(n))),
         samples, warmup, || { let _ = gpu.sum(&a)?; Ok(()) },
     )?;
+    assert_eq!(gpu.sum(&a)?.to_vec()?, [7_500_000.0]);
+    assert_eq!(gpu.mean(&a)?.to_vec()?, [0.75]);
     let mapped = &a * &a;
+    let mean = mapped.clone().mean();
+    assert_eq!(mean.eval()?.to_vec()?, [0.5625]);
+    bench_wall(
+        &gpu, &mut rows, "reduction", "square.mean lazy", Some(Work::Bytes(element_bytes(n))),
+        samples, warmup, || { let _ = mean.eval()?; Ok(()) },
+    )?;
     let lazy = mapped.clone().sum();
     assert_eq!(lazy.eval()?.to_vec()?, [5_625_000.0]);
     assert_eq!(gpu.sum(&mapped.eval()?)?.to_vec()?, [5_625_000.0]);

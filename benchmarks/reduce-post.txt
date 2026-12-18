@@ -1,0 +1,75 @@
+NVIDIA GeForce RTX 5060 Laptop GPU | Vulkan | NVIDIA 610.47 | samples=30, warmup=10
+FP16=true, subgroups=true, timestamps=true, max_storage_bytes=4294967295
+category           operator                                         wall_p50   wall_p95    cpu_p50   gpu_p50 / metric
+----------------------------------------------------------------------------------------------------------------------
+elementwise        add                                              456.80us   490.00us    33.30us          357.79 us   335.39 GB/s
+elementwise        sub                                              450.90us   468.00us    31.30us          356.19 us   336.90 GB/s
+elementwise        mul                                              452.00us   478.20us    34.50us          358.08 us   335.12 GB/s
+elementwise        div                                              460.30us   476.80us    35.90us          357.76 us   335.42 GB/s
+elementwise        min(expr)                                        456.30us   517.00us    34.60us          356.45 us   336.65 GB/s
+elementwise        max(expr)                                        454.10us   506.00us    33.80us          357.70 us   335.48 GB/s
+elementwise        unary: exp                                       330.20us   387.90us    33.40us          233.06 us   343.27 GB/s
+elementwise        unary: log                                       327.80us   367.60us    33.00us          232.90 us   343.50 GB/s
+elementwise        unary: sqrt                                      325.70us   352.60us    31.10us          232.77 us   343.69 GB/s
+elementwise        unary: sin                                       325.10us   399.20us    30.40us          232.67 us   343.83 GB/s
+elementwise        unary: cos                                       321.60us   385.00us    29.60us          233.47 us   342.65 GB/s
+elementwise        unary: relu                                      334.60us   350.40us    36.70us          233.28 us   342.94 GB/s
+elementwise        unary: sigmoid                                   329.00us   350.80us    33.30us          233.98 us   341.90 GB/s
+elementwise        unary: gelu                                      328.30us   384.00us    32.10us          233.25 us   342.98 GB/s
+elementwise        scalar broadcast: a * 2.0                        321.90us   358.60us    30.60us          233.28 us   342.94 GB/s
+elementwise        fused: (a + b) * c -> relu                       586.60us   606.40us    39.00us          479.94 us   333.38 GB/s
+elementwise        map kernel!(x*x+1)                               372.50us   480.80us    33.10us          269.34 us   297.02 GB/s
+gpu-buffer         gpu.add                                          446.50us   508.10us    44.40us                n/a   268.76 GB/s
+gpu-buffer         gpu.sub                                          446.80us   473.40us    44.00us                n/a   268.58 GB/s
+gpu-buffer         gpu.mul                                          467.80us   652.00us    50.70us                n/a   256.52 GB/s
+gpu-buffer         gpu.div                                          450.90us   514.40us    46.00us                n/a   266.13 GB/s
+gpu-buffer         gpu.exp                                          322.20us   435.20us    40.50us                n/a   248.29 GB/s
+gpu-buffer         gpu.log                                          320.00us   338.80us    42.40us                n/a   250.00 GB/s
+gpu-buffer         gpu.sqrt                                         325.00us   345.90us    43.70us                n/a   246.15 GB/s
+gpu-buffer         gpu.sin                                          320.50us   361.10us    43.80us                n/a   249.61 GB/s
+gpu-buffer         gpu.cos                                          320.00us   697.90us    41.60us                n/a   250.00 GB/s
+gpu-buffer         gpu.relu                                         327.30us   341.20us    45.30us                n/a   244.42 GB/s
+gpu-buffer         gpu.sigmoid                                      322.90us   467.20us    41.50us                n/a   247.75 GB/s
+gpu-buffer         gpu.gelu                                         321.10us   381.50us    40.10us                n/a   249.14 GB/s
+reduction          gpu.sum                                          227.90us   238.00us    34.10us                n/a   175.52 GB/s
+reduction          square.mean lazy                                 241.50us   263.60us    44.70us                n/a   165.63 GB/s
+reduction          square.sum lazy                                  238.00us   251.60us    42.40us                n/a   168.07 GB/s
+reduction          square.sum materialized                          413.40us   467.50us    58.40us                n/a    96.76 GB/s
+reduction          gpu.mean                                         237.10us   246.10us    40.20us                n/a   168.71 GB/s
+reduction          gpu.max                                          238.90us   276.40us    32.70us                n/a   167.43 GB/s
+reduction          gpu.min                                          236.80us   457.20us    34.70us                n/a   168.92 GB/s
+scan-sort-histogram gpu.prefix_sum                                 11324.40us 12358.10us  4347.50us                n/a     3.53 GB/s
+scan-sort-histogram gpu.sort (u32, 1M)                             45217.10us 51733.90us 40612.90us                n/a     0.09 GB/s
+scan-sort-histogram gpu.histogram (u32, 256 bins)                    654.00us   909.60us    48.50us                n/a    61.16 GB/s
+matrix             gpu.matmul 256x256                                92.90us   119.10us    27.60us                n/a   361.19 GFLOP/s
+matrix             gpu.matmul 1024x1024                             645.30us   879.40us    42.30us                n/a  3327.88 GFLOP/s
+matrix             gpu.matmul 2048x2048                            4102.70us  4370.90us    77.60us                n/a  4187.45 GFLOP/s
+matrix             gpu.transpose 4096x4096                         1561.50us  2196.00us   136.50us                n/a    85.95 GB/s
+image              gpu.grayscale 1920x1080                          192.40us   299.00us    38.50us                n/a   215.55 GB/s
+image              gpu.convolve 512x512, 3x3                        332.90us   733.40us   111.80us                n/a     6.30 GB/s
+image              gpu.gaussian_blur 512x512, r=3                   703.60us   850.30us   504.50us                n/a     2.98 GB/s
+tensor             tensor.binary_scalar_f32 (add)                   315.90us   353.10us    39.20us                n/a   253.24 GB/s
+tensor             tensor.binary_f32 (mul, 10M)                     446.50us   571.10us    47.00us                n/a   268.76 GB/s
+tensor             tensor.binary_f32 broadcast [2048,2048]+[2048]    99.30us   136.90us    22.70us                n/a   337.99 GB/s
+tensor             tensor.unary_f32 (sigmoid, 10M)                  388.50us   504.00us    43.30us                n/a   205.92 GB/s
+tensor             tensor.sum_f32 (10M)                             241.30us   348.90us    45.20us                n/a   165.77 GB/s
+tensor             tensor.mean_f32 (10M)                            223.50us   261.70us    30.20us                n/a   178.97 GB/s
+tensor             tensor.gelu_f32 (erf)                            107.10us   239.30us    26.10us                n/a   298.79 GB/s
+tensor             tensor.gelu_f32 (tanh)                            93.00us   119.40us    29.70us                n/a   344.09 GB/s
+tensor             tensor.softmax_f32 [4096,1024]                   161.90us   198.60us    34.20us                n/a   207.25 GB/s
+tensor             tensor.mm_f32 1024x1024                          372.20us   391.50us    38.60us                n/a  5769.70 GFLOP/s
+tensor             tensor.addmm_f32 1024x1024                       380.30us   411.60us    59.40us                n/a  5646.81 GFLOP/s
+tensor             tensor.mm_f32 2048x2048                         1959.60us  2047.40us    53.10us                n/a  8767.03 GFLOP/s
+tensor             tensor.addmm_f32 2048x2048                      2077.90us  2195.70us    76.60us                n/a  8267.90 GFLOP/s
+tensor             tensor.fill_f32 (10M)                            198.50us   217.10us    26.10us                n/a   201.51 GB/s
+stream             stream.add (10M)                                 527.60us   543.40us    41.80us                n/a   227.45 GB/s
+stream             stream.relu (10M)                                382.40us   403.00us    41.10us                n/a   209.21 GB/s
+stream             stream.softmax (65536)                           177.20us   201.60us    28.30us                n/a     2.96 GB/s
+stream             stream.matmul 1024x1024                          364.90us   389.20us    31.40us                n/a  5885.13 GFLOP/s
+creation-transfer  zeros::<f32> (10M)                               195.00us   220.30us    23.00us                n/a   205.13 GB/s
+creation-transfer  ones::<f32> (10M)                                195.80us   287.50us    20.50us                n/a   204.29 GB/s
+creation-transfer  arange (10M)                                     421.10us   521.50us    87.50us                n/a    94.99 GB/s
+creation-transfer  linspace (10M)                                   420.80us   721.00us    85.20us                n/a    95.06 GB/s
+creation-transfer  random::<f32> (10M)                            25980.80us 30777.60us 24519.80us                n/a     1.54 GB/s
+creation-transfer  upload (10M)                                    6698.90us  7086.70us  4399.40us                n/a     5.97 GB/s
+creation-transfer  readback (10M)                                 12012.60us 18226.80us 12010.80us                n/a     3.33 GB/s

@@ -1,3 +1,4 @@
+use crate::Reduction;
 use crate::{Buffer, Dispatch, Error, Expr, Gpu, Kernel, Result, fusion::LINEAR_INDEX, limit};
 
 macro_rules! binary {
@@ -18,70 +19,88 @@ macro_rules! unary {
 
 impl Gpu {
     binary!(add +, sub -, mul *, div /);
-    unary!(exp, log, sqrt, sin, cos, relu, sigmoid, gelu);
+    unary!(
+        exp, log, sqrt, sin, cos, relu, sigmoid, gelu, abs, tanh, floor, ceil, round, trunc, exp2,
+        log2
+    );
 
     pub fn sum(&self, input: &Buffer<f32>) -> Result<Buffer<f32>> {
-        self.reduce(input, 0)
+        self.reduce(input, Reduction::Sum)
     }
 
     pub fn mean(&self, input: &Buffer<f32>) -> Result<Buffer<f32>> {
-        self.nonempty(input, "mean")?;
-        let sum = self.sum(input)?;
-        self.eval(&(&sum / input.len() as f32))
+        self.reduce(input, Reduction::Mean)
     }
-
     pub fn max(&self, input: &Buffer<f32>) -> Result<Buffer<f32>> {
-        self.nonempty(input, "max")?;
-        self.reduce(input, 1)
+        self.reduce(input, Reduction::Max)
     }
-
     pub fn min(&self, input: &Buffer<f32>) -> Result<Buffer<f32>> {
-        self.nonempty(input, "min")?;
-        self.reduce(input, 2)
-    }
-
-    fn nonempty(&self, input: &Buffer<f32>, name: &str) -> Result<()> {
-        if input.is_empty() {
-            return Err(Error::Argument(format!("{name} needs a nonempty buffer")));
-        }
-        Ok(())
+        self.reduce(input, Reduction::Min)
     }
 
     fn width(&self) -> u32 {
         self.max_linear_width().min(256)
     }
 
-    fn reduce(&self, input: &Buffer<f32>, mode: u32) -> Result<Buffer<f32>> {
+    pub(crate) fn reduce(&self, input: &Buffer<f32>, mode: Reduction) -> Result<Buffer<f32>> {
         self.same(&input.gpu, "reduction input")?;
-        if input.is_empty() {
-            return self.upload(&[0.0]);
-        }
         self.reduce_passes(input, mode, None)
     }
 
-    pub(crate) fn reduce_map(&self, plan: crate::fusion::MapPlan) -> Result<Buffer<f32>> {
-        if plan.len == 0 {
-            return self.upload(&[0.0]);
-        }
-        self.reduce_passes(&plan.inputs[0], 0, Some(&plan))
+    pub(crate) fn reduce_map(
+        &self,
+        plan: crate::fusion::MapPlan,
+        mode: Reduction,
+    ) -> Result<Buffer<f32>> {
+        self.reduce_passes(&plan.inputs[0], mode, Some(&plan))
     }
 
     fn reduce_passes(
         &self,
         input: &Buffer<f32>,
-        mode: u32,
+        op: Reduction,
         mut map: Option<&crate::fusion::MapPlan>,
     ) -> Result<Buffer<f32>> {
+        if input.is_empty() {
+            return if op == Reduction::Sum {
+                self.upload(&[0.0])
+            } else {
+                Err(Error::Argument("reduction needs a nonempty buffer".into()))
+            };
+        }
+        let mode: u32 = match op {
+            Reduction::Max => 1,
+            Reduction::Min => 2,
+            _ => 0,
+        };
         const LOAD: &str = "@group(0) @binding(0) var<storage, read> input: array<f32>;
         @group(0) @binding(1) var<storage, read_write> output: array<f32>;
         fn read_value(i:u32) -> f32 { return input[i]; }
         fn input_count() -> u32 { return arrayLength(&input); }";
         let width = 1 << self.width().ilog2();
-        let compile = |prefix: &str| {
+        let compile = |prefix: &str, final_mean: bool| {
+            let finish = if final_mean {
+                "@group(0) @binding(2) var<storage,read> original:array<f32>;
+                 fn finish(v:f32)->f32 {return v / f32(arrayLength(&original));}"
+            } else if op == Reduction::Mean && input.len() <= width as usize * 2 {
+                "fn finish(v:f32)->f32 {return v / f32(input_count());}"
+            } else {
+                "fn finish(v:f32)->f32 {return v;}"
+            };
             self.kernel_with(
-                &format!("{prefix}\n{}", include_str!("../shaders/reduce.wgsl")),
+                &format!(
+                    "{prefix}\n{finish}\n{}",
+                    include_str!("../shaders/reduce.wgsl")
+                ),
                 "main",
-                &[("workgroup_width", width.into()), ("mode", mode.into())],
+                &[
+                    ("tree_width", width.into()),
+                    (
+                        "workgroup_width",
+                        (if width >= 8 { width / 8 } else { width }).into(),
+                    ),
+                    ("mode", mode.into()),
+                ],
             )
         };
         let mut batch = self.batch();
@@ -91,14 +110,19 @@ impl Gpu {
             let count = current.len().div_ceil(width as usize * 2);
             let next = self.allocate(count)?;
             let command = if let Some(plan) = map.take() {
-                let mut command = self.dispatch(&compile(&plan.reduction_source())?);
+                let mut command = self.dispatch(&compile(&plan.reduction_source(), false)?);
                 for (slot, buffer) in plan.inputs.iter().enumerate() {
                     command = command.bind(slot as u32, buffer);
                 }
                 command.bind(plan.inputs.len() as u32, &next)
+            } else if op == Reduction::Mean && count == 1 && current.len() != input.len() {
+                self.dispatch(&compile(LOAD, true)?)
+                    .bind(0, &current)
+                    .bind(1, &next)
+                    .bind(2, input)
             } else {
                 if plain.is_none() {
-                    plain = Some(compile(LOAD)?);
+                    plain = Some(compile(LOAD, false)?);
                 }
                 self.dispatch(plain.as_ref().unwrap())
                     .bind(0, &current)

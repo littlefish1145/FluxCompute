@@ -1,0 +1,6 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU FP32 10M warmup=10 samples=30
+us: first wall_p50 wall_p95 cpu_p50 event_p50
+sum 46190.4 135.9 138.5 12.3 134.24
+square.sum 15101.3 320.9 324.9 17.7 317.47
+mean 21032.5 137.5 147.1 13.3 137.28
+square.mean 305.6 320.9 353.3 18.2 319.94

@@ -200,3 +200,95 @@ fn parallel_macros_infer_bindings_and_clip_launch() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mapped_reductions_and_math() -> Result<()> {
+    use rand::{Rng, SeedableRng};
+    let Some(gpu) = gpu()? else { return Ok(()) };
+    let mut rng = rand::rngs::StdRng::seed_from_u64(72);
+    for n in [0, 1, 127, 256, 511, 512, 513, 262145] {
+        let data: Vec<f32> = (0..n).map(|_| rng.random_range(-5..=5) as f32).collect();
+        let x = gpu.upload(&data)?;
+        let y = Expr::from(&x).square();
+        if n == 0 {
+            assert!(y.clone().amin().eval().is_err());
+            assert!(y.clone().amax().eval().is_err());
+            assert!(y.mean().eval().is_err());
+            continue;
+        }
+        let squares = data.iter().map(|v| v * v);
+        let expected = squares.clone().sum::<f32>() / n as f32;
+        let start = gpu.stats();
+        let result = y.clone().mean().eval()?;
+        assert_eq!(gpu.stats().submissions - start.submissions, 1);
+        assert_eq!(result.to_vec()?, [expected]);
+        assert_eq!(
+            gpu.mean(&x)?.to_vec()?,
+            [data.iter().sum::<f32>() / n as f32]
+        );
+        assert_eq!(
+            y.clone().amin().eval()?.to_vec()?,
+            [squares.clone().reduce(f32::min).unwrap()]
+        );
+        assert_eq!(
+            y.amax().eval()?.to_vec()?,
+            [squares.reduce(f32::max).unwrap()]
+        );
+    }
+    let a = gpu.upload(&[-2.25f32, 1.75])?;
+    assert_eq!(gpu.abs(&a)?.to_vec()?, [2.25, 1.75]);
+    assert_eq!(gpu.floor(&a)?.to_vec()?, [-3., 1.]);
+    assert_eq!(gpu.ceil(&a)?.to_vec()?, [-2., 2.]);
+    assert_eq!(gpu.round(&a)?.to_vec()?, [-2., 2.]);
+    assert_eq!(gpu.trunc(&a)?.to_vec()?, [-2., 1.]);
+    for (x, y) in Expr::from(&a)
+        .exp2()
+        .log2()
+        .tanh()
+        .eval()?
+        .to_vec()?
+        .into_iter()
+        .zip([-2.25f32, 1.75])
+    {
+        assert!((x - y.tanh()).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+fn reduction_preserves_tree_with_cancellation() -> Result<()> {
+    let Some(gpu) = gpu()? else { return Ok(()) };
+    let limits = &gpu.capabilities().limits;
+    let width = 1usize
+        << limits
+            .max_compute_invocations_per_workgroup
+            .min(limits.max_compute_workgroup_size_x)
+            .min(256)
+            .ilog2();
+    let pattern = [1e20f32, 3.5, -1e20, -0.25, 1e-20, -12.75, 0.5];
+    let mut values: Vec<_> = pattern
+        .into_iter()
+        .cycle()
+        .take(2 * width * width + 37)
+        .collect();
+    let input = gpu.upload(&values)?;
+    while values.len() > 1 {
+        values = values
+            .chunks(2 * width)
+            .map(|chunk| {
+                let mut tmp = chunk.to_vec();
+                tmp.resize(width * 2, 0.);
+                let mut stride = width;
+                while stride != 0 {
+                    for i in 0..stride {
+                        tmp[i] += tmp[i + stride];
+                    }
+                    stride /= 2;
+                }
+                tmp[0]
+            })
+            .collect();
+    }
+    assert_eq!(gpu.sum(&input)?.to_vec()?, values);
+    Ok(())
+}

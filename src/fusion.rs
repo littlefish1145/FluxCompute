@@ -27,16 +27,25 @@ impl MapKernel {
     }
 }
 
-/// A lazy sum of an array or elementwise expression.
-pub struct SumExpr(Expr);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reduction {
+    Sum,
+    Max,
+    Min,
+    Mean,
+}
 
-impl SumExpr {
+/// Deferred full reduction over a scalar map.
+pub struct ReduceExpr(Expr, Reduction);
+pub type SumExpr = ReduceExpr;
+
+impl ReduceExpr {
     pub fn eval(&self) -> Result<Buffer<f32>> {
         if let Node::Input(input) = self.0.0.as_ref() {
-            return input.gpu.sum(input);
+            return input.gpu.reduce(input, self.1);
         }
         let gpu = self.0.gpu()?;
-        gpu.reduce_map(gpu.compile_map(&self.0, None)?)
+        gpu.reduce_map(gpu.compile_map(&self.0, None)?, self.1)
     }
 }
 
@@ -131,7 +140,10 @@ macro_rules! unary {
 }
 
 impl Expr {
-    unary!(exp, log, sqrt, sin, cos, relu, sigmoid, gelu);
+    unary!(
+        exp, log, sqrt, sin, cos, relu, sigmoid, gelu, abs, tanh, floor, ceil, round, trunc, exp2,
+        log2
+    );
 
     /// Evaluate on the device of the input arrays.
     pub fn eval(&self) -> Result<Buffer<f32>> {
@@ -143,7 +155,23 @@ impl Expr {
     }
 
     pub fn sum(self) -> SumExpr {
-        SumExpr(self)
+        self.reduce(Reduction::Sum)
+    }
+
+    pub fn reduce(self, op: Reduction) -> ReduceExpr {
+        ReduceExpr(self, op)
+    }
+    pub fn mean(self) -> ReduceExpr {
+        self.reduce(Reduction::Mean)
+    }
+    pub fn amax(self) -> ReduceExpr {
+        self.reduce(Reduction::Max)
+    }
+    pub fn amin(self) -> ReduceExpr {
+        self.reduce(Reduction::Min)
+    }
+    pub fn square(self) -> Expr {
+        self.clone() * self
     }
 
     fn gpu(&self) -> Result<&Gpu> {

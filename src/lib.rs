@@ -26,7 +26,7 @@ pub use device::{
 };
 pub use dispatch::{Batch, Dispatch, Executable, Submission};
 pub use fluxcompute_macros::{gpu_kernel, kernel};
-pub use fusion::{Expr, MapKernel, SumExpr};
+pub use fusion::{Expr, MapKernel, ReduceExpr, Reduction, SumExpr};
 pub use kernel::Kernel;
 pub use memory::StorageStats;
 pub use profiler::Profile;
