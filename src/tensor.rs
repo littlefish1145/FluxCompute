@@ -62,6 +62,11 @@ pub enum UnaryOp {
     Sqrt,
     Sin,
     Cos,
+    Silu,
+    Tanh,
+    Neg,
+    Abs,
+    Rsqrt,
 }
 
 /// Shared Vulkan storage with a logical byte length independent of tensor views.
@@ -527,8 +532,33 @@ impl TensorDesc {
             UnaryOp::Sqrt => input.sqrt(),
             UnaryOp::Sin => input.sin(),
             UnaryOp::Cos => input.cos(),
+            UnaryOp::Silu => input.clone() * input.sigmoid(),
+            UnaryOp::Tanh => input.tanh(),
+            UnaryOp::Neg => input * -1.0,
+            UnaryOp::Abs => input.abs(),
+            UnaryOp::Rsqrt => 1.0f32 / input.sqrt(),
         };
         self.evaluate_f32(&expression, self.shape.clone())
+    }
+
+    /// SiLU saves the input; sigmoid and tanh save the forward output.
+    pub fn activation_backward_f32(&self, saved: &Self, op: UnaryOp) -> Result<Self> {
+        self.device().same(saved.device(), "saved activation")?;
+        if self.shape != saved.shape {
+            return Err(argument("activation gradient and saved tensor shapes differ"));
+        }
+        let g = Expr::from(self.packed_f32()?);
+        let x = Expr::from(saved.packed_f32()?);
+        let grad = match op {
+            UnaryOp::Silu => {
+                let s = x.clone().sigmoid();
+                g * s.clone() * (1.0f32 + x * (1.0f32 - s))
+            }
+            UnaryOp::Sigmoid => g * (1.0f32 - x.clone()) * x,
+            UnaryOp::Tanh => g * (1.0f32 - x.square()),
+            _ => return Err(argument("unsupported activation backward")),
+        };
+        self.evaluate_f32(&grad, self.shape.clone())
     }
 
     fn evaluate_f32(&self, expression: &Expr, shape: Vec<usize>) -> Result<Self> {

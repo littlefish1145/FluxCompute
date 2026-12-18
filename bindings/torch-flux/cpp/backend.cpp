@@ -337,6 +337,13 @@ at::Tensor binary_tensor_alpha(const at::Tensor& self, const at::Tensor& other, 
     return from_storage(result, shape, self.scalar_type());
 }
 
+at::Tensor& flux_add_inplace(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+    TORCH_CHECK(full_storage(self), "FluxCompute add_ requires full contiguous storage");
+    TORCH_CHECK(self.scalar_type() == at::kFloat, "FluxCompute add_ requires FP32");
+    auto result = binary_tensor_alpha<FLUX_ADD>(self, other, alpha);
+    return flux_copy(self, result, false);
+}
+
 template <FluxBinaryOp op>
 at::Tensor binary_scalar(const at::Tensor& self, const at::Scalar& other) {
     return binary_scalar_alpha<op>(self, other, 1);
@@ -431,6 +438,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("_local_scalar_dense", TORCH_FN(local_scalar));
     ops.impl("add.Scalar", TORCH_FN(binary_scalar_alpha<FLUX_ADD>));
     ops.impl("add.Tensor", TORCH_FN(binary_tensor_alpha<FLUX_ADD>));
+    ops.impl("add_.Tensor", TORCH_FN(flux_add_inplace));
     ops.impl("sub.Scalar", TORCH_FN(binary_scalar_alpha<FLUX_SUB>));
     ops.impl("sub.Tensor", TORCH_FN(binary_tensor_alpha<FLUX_SUB>));
     ops.impl("mul.Scalar", TORCH_FN(binary_scalar<FLUX_MUL>));
@@ -438,6 +446,14 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("div.Scalar", TORCH_FN(binary_scalar<FLUX_DIV>));
     ops.impl("div.Tensor", TORCH_FN(binary_tensor<FLUX_DIV>));
     ops.impl("relu", TORCH_FN(unary<FLUX_RELU>));
+    ops.impl("silu", TORCH_FN(unary<FLUX_SILU>));
+    ops.impl("tanh", TORCH_FN(unary<FLUX_TANH>));
+    ops.impl("neg", TORCH_FN(unary<FLUX_NEG>));
+    ops.impl("abs", TORCH_FN(unary<FLUX_ABS>));
+    ops.impl("rsqrt", TORCH_FN(unary<FLUX_RSQRT>));
+    ops.impl("silu_backward", TORCH_FN(binary_tensor<FLUX_SILU_BACKWARD>));
+    ops.impl("sigmoid_backward", TORCH_FN(binary_tensor<FLUX_SIGMOID_BACKWARD>));
+    ops.impl("tanh_backward", TORCH_FN(binary_tensor<FLUX_TANH_BACKWARD>));
     ops.impl("sigmoid", TORCH_FN(unary<FLUX_SIGMOID>));
     ops.impl("exp", TORCH_FN(unary<FLUX_EXP>));
     ops.impl("log", TORCH_FN(unary<FLUX_LOG>));

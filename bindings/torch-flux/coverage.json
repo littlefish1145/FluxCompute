@@ -8,6 +8,15 @@
     "f32": ["f32"]
   },
   "operators": [
+    {"schema":"aten::add_.Tensor","mode":"native_gpu","dtype_set":"f32","layout":"full contiguous destination","backward":"unverified","test":"test_add_inplace_alias","performance_case":null},
+    {"schema":"aten::silu","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"tested first order","test":"test_activation_gradients","performance_case":"silu"},
+    {"schema":"aten::tanh","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"tested first order","test":"test_activation_gradients","performance_case":null},
+    {"schema":"aten::neg","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"unverified","test":"test_unary_strides","performance_case":null},
+    {"schema":"aten::abs","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"unverified","test":"test_unary_strides","performance_case":null},
+    {"schema":"aten::rsqrt","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"unverified","test":"test_unary_strides","performance_case":null},
+    {"schema":"aten::silu_backward","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"unverified","test":"test_activation_gradients","performance_case":null},
+    {"schema":"aten::sigmoid_backward","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"unverified","test":"test_activation_gradients","performance_case":null},
+    {"schema":"aten::tanh_backward","mode":"native_gpu","dtype_set":"f32","layout":"nonnegative strides, equal shapes for backward","backward":"unverified","test":"test_activation_gradients","performance_case":null},
     {"schema":"aten::empty.memory_format","mode":"native_gpu","dtype_set":"storage","layout":"contiguous or channels-last","backward":"unverified","test":"test_requested_empty_transpose_and_copy","performance_case":null},
     {"schema":"aten::empty_strided","mode":"native_gpu","dtype_set":"storage","layout":"nonnegative strides","backward":"unverified","test":"test_requested_empty_transpose_and_copy","performance_case":null},
     {"schema":"aten::as_strided","mode":"native_gpu","dtype_set":"storage","layout":"bounded nonnegative strides and offset","backward":"unverified","test":"test_strided_view_shares_storage_and_preserves_int64","performance_case":null},

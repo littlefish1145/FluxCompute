@@ -65,6 +65,11 @@ fn unary_op(op: u32) -> Result<UnaryOp> {
         4 => Ok(UnaryOp::Sqrt),
         5 => Ok(UnaryOp::Sin),
         6 => Ok(UnaryOp::Cos),
+        7 => Ok(UnaryOp::Silu),
+        8 => Ok(UnaryOp::Tanh),
+        9 => Ok(UnaryOp::Neg),
+        10 => Ok(UnaryOp::Abs),
+        11 => Ok(UnaryOp::Rsqrt),
         _ => Err(invalid("unknown unary operator")),
     }
 }
@@ -322,7 +327,12 @@ pub unsafe extern "C" fn flux_binary_f32(
         let out = unsafe { output(out) }?;
         let left = unsafe { descriptor(left) }?;
         let right = unsafe { descriptor(right) }?;
-        let result = left.binary_f32(&right, binary_op(op)?, alpha)?;
+        let result = match op {
+            4 => left.activation_backward_f32(&right, UnaryOp::Silu),
+            5 => left.activation_backward_f32(&right, UnaryOp::Sigmoid),
+            6 => left.activation_backward_f32(&right, UnaryOp::Tanh),
+            _ => left.binary_f32(&right, binary_op(op)?, alpha),
+        }?;
         *out = Box::into_raw(Box::new(result.storage().clone()));
         Ok(())
     })
