@@ -192,3 +192,9 @@ tests/bench_amp.py 使用设备常驻输入、no_grad、FP32 输入输出和可�
 ### 动态输入 Encoder
 
 AMP 下高秩带偏置的 Linear 先整理为连续布局，复用 addmm。SDPA 在 FP32 下执行已有数学分解，残差加法按类型提升。QKV 反向支持连续半精度切片写入，每个线程负责一个 32 位字并保留边界外的半字。FP16 清零目前要求偶数元素和完整连续存储。test_attention 的 8 项验证层测试通过，包括三步不同形状的单层 SiLU Encoder（dropout=0，SGD）对照 CPU FP32 的输出、输入和参数梯度、最终参数。尚未验证多层和非零 dropout。未融合的同形半精度加法需要四次派发，见 benchmarks/half-add-before.txt。
+
+### FP16 二元 Map
+
+相同形状且占满连续存储的半精度加减乘除使用一个 Map，每线程解包两个元素，在 FP32 下运算并一次舍入写回。加减的 alpha 走推送常量。广播和非连续输入继续使用显式 FP32 中间张量，add_ 另需写回原存储。test_half_map 覆盖空输入、奇数长度、非有限值、原地相加和派发计数。验证层下 Torch 49 项、Rust 27 项通过，Rust 大池测试本轮跳过。
+
+RTX 5060 Laptop 上 tests/bench_half_add.py 对设备常驻输入先核对 CPU，预热 10 次，同步计时 30 次。benchmarks/half-add-before.txt 和 half-add-after.txt 记录全部样本组统计。三组加法派发均由 4 降至 1，同步中位数依次从 200.9、185.6、189.4 降至 89.2、70.7、72.5 微秒，同轮 CUDA Eager 为 16.2、16.5、18.8 微秒。主机调用中位数 43.7、32.9、24.3 微秒，均超过 CUDA 同步延迟。下一步需分离提交与等待成本；本次未测独立 GPU 时间、显存流量或整层训练加速比。

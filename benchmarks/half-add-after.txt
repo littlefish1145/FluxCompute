@@ -1,0 +1,8 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU warmup=10 samples=30
+device op shape wall_p50_us wall_p95_us host_p50_us dispatches
+flux half_add (3, 11, 3, 32) 89.2 101.4 43.7 1
+cuda half_add (3, 11, 3, 32) 16.2 36.7 10.7 None
+flux half_add (513,) 70.7 94.3 32.9 1
+cuda half_add (513,) 16.5 29.3 10.7 None
+flux half_add (1024, 1024) 72.5 119.1 24.3 1
+cuda half_add (1024, 1024) 18.8 21.0 8.8 None

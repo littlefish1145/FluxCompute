@@ -682,6 +682,70 @@ impl TensorDesc {
         self.evaluate_f32(&expression, self.shape.clone())
     }
 
+    /// Map pairs of packed half values with FP32 intermediates and one rounding on store.
+    pub fn binary_f16(&self, other: &Self, op: BinaryOp, alpha: f32) -> Result<Self> {
+        let gpu = self.device();
+        gpu.same(other.device(), "right operand")?;
+        if self.dtype != DType::F16
+            || other.dtype != DType::F16
+            || self.shape != other.shape
+            || !self.is_packed()
+            || !other.is_packed()
+        {
+            return Err(argument(
+                "packed half map requires matching contiguous half tensors",
+            ));
+        }
+        let words = self.numel.div_ceil(2);
+        gpu_index(words)?;
+        let output: Buffer<u16> = gpu.allocate(self.numel)?;
+        let result = Self::with_format(
+            StorageHandle::from_buffer(&output)?,
+            self.shape.clone(),
+            DType::F16,
+            MemoryFormat::Contiguous,
+        )?;
+        if words == 0 {
+            return Ok(result);
+        }
+        let expr = match op {
+            BinaryOp::Add => "a + b * scale",
+            BinaryOp::Sub => "a - b * scale",
+            BinaryOp::Mul => "a * b",
+            BinaryOp::Div => "a / b",
+        };
+        let body = format!(
+            r#"
+            var<push_constant> scale:f32;
+            @group(0) @binding(0) var<storage,read> x:array<u32>;
+            @group(0) @binding(1) var<storage,read> y:array<u32>;
+            @group(0) @binding(2) var<storage,read_write> out_data:array<u32>;
+            fn compute_at(i:u32) {{
+                if i>=arrayLength(&out_data) {{ return; }}
+                let a = unpack2x16float(x[i]);
+                let b = unpack2x16float(y[i]);
+                out_data[i] = pack2x16float({expr});
+            }}
+        "#
+        );
+        let left = self.storage.0.reinterpret::<u32>(words)?;
+        let right = other.storage.0.reinterpret::<u32>(words)?;
+        let out = result.storage.0.reinterpret::<u32>(words)?;
+        let kernel = gpu.linear_kernel(&body)?;
+        let command = gpu
+            .dispatch(&kernel)
+            .bind(0, &left)
+            .bind(1, &right)
+            .bind(2, &out);
+        let command = if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            command.push_f32(alpha)
+        } else {
+            command
+        };
+        command.workgroups(gpu.linear_grid(words)?).submit()?;
+        Ok(result)
+    }
+
     /// Apply a binary operator with right-aligned broadcasting.
     pub fn binary_f32(&self, other: &Self, op: BinaryOp, alpha: f32) -> Result<Self> {
         self.device().same(other.device(), "right operand")?;

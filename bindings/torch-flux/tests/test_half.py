@@ -95,3 +95,20 @@ class HalfGemm(unittest.TestCase):
         expected = x.cpu().half() @ layer.weight.detach().cpu().half().T
         torch.testing.assert_close(product.detach().cpu(), expected, rtol=0.002, atol=1e-4)
         self.assertEqual(layer(x).dtype, torch.float32)
+
+    def test_half_map(self):
+        for n in [0, 1, 513, 3168]:
+            x, y = torch.randn(n).half(), torch.randn(n).half()
+            if n > 1:
+                x[:3] = torch.tensor([float("inf"), float("nan"), -1.])
+                y[:3] = 0
+            a, b = x.to("flux"), y.to("flux")
+            for op in (torch.add, torch.sub, torch.mul, torch.div):
+                kwargs = dict(alpha=0.5) if op in (torch.add, torch.sub) else {}
+                before = torch_flux.memory_stats()["dispatches"]
+                result = op(a, b, **kwargs)
+                self.assertEqual(torch_flux.memory_stats()["dispatches"] - before, int(n > 0))
+                expected = op(x.float(), y.float(), **kwargs).half()
+                torch.testing.assert_close(result.cpu(), expected, equal_nan=True)
+            a.add_(b)
+            torch.testing.assert_close(a.cpu(), x + y, equal_nan=True)

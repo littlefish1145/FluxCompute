@@ -400,6 +400,7 @@ pub unsafe extern "C" fn flux_binary_f32(
             4 => left.activation_backward_f32(&right, UnaryOp::Silu),
             5 => left.activation_backward_f32(&right, UnaryOp::Sigmoid),
             6 => left.activation_backward_f32(&right, UnaryOp::Tanh),
+            _ if left.dtype() == DType::F16 => left.binary_f16(&right, binary_op(op)?, alpha),
             _ => left.binary_f32(&right, binary_op(op)?, alpha),
         }?;
         *out = Box::into_raw(Box::new(result.storage().clone()));

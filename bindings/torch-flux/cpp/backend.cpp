@@ -345,7 +345,8 @@ at::Tensor binary_scalar_alpha(const at::Tensor& self, const at::Scalar& other, 
 template <FluxBinaryOp op>
 at::Tensor binary_tensor_alpha(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
     if (self.scalar_type() == at::kHalf && other.scalar_type() == at::kHalf &&
-        self.device() == other.device()) {
+        self.device() == other.device() &&
+        (!full_storage(self) || !full_storage(other) || self.sizes() != other.sizes())) {
         return binary_tensor_alpha<op>(self.to(at::kFloat), other.to(at::kFloat), alpha).to(at::kHalf);
     }
     if (other.device().is_cpu() && other.dim() == 0) {
