@@ -1,6 +1,7 @@
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<f32>;
 
+override safe_rows: u32 = 0u;
 override lanes: u32;
 override columns: u32;
 var<workgroup> scratch: array<u32, 256>;
@@ -68,7 +69,7 @@ fn main(
     } else {
         // Match PyTorch for rows containing NaN or +Inf and rows of all -Inf.
         for (var col = lane; col < columns; col += lanes) {
-            output[base + col] = bitcast<f32>(0x7fc00000u);
+            output[base + col] = select(bitcast<f32>(0x7fc00000u), 0.0, safe_rows != 0u && bits == 0xff800000u);
         }
     }
 }

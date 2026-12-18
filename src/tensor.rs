@@ -392,6 +392,61 @@ impl TensorDesc {
         self.device().copy_into(&packed.storage.0, &storage.0)
     }
 
+    /// Copy FP32 gradients into nonoverlapping slices without changing storage identity.
+    pub fn copy_into_view_f32(&self, dst: &Self) -> Result<()> {
+        let gpu = self.device();
+        gpu.same(dst.device(), "view copy")?;
+        if self.shape != dst.shape || self.dtype != DType::F32 || dst.dtype != DType::F32 {
+            return Err(argument("view copy requires matching FP32 tensors"));
+        }
+        if self.numel == 0 {
+            return Ok(());
+        }
+        if self.storage.shares_allocation(&dst.storage) {
+            return Err(argument("view copy requires distinct allocations"));
+        }
+        let mut axes: Vec<_> = dst
+            .strides
+            .iter()
+            .copied()
+            .zip(dst.shape.iter().copied())
+            .filter(|&(_, n)| n > 1)
+            .collect();
+        axes.sort_unstable();
+        let mut span = 1usize;
+        for (stride, size) in axes {
+            if stride < span {
+                return Err(argument("overlapping view destination"));
+            }
+            span = span
+                .checked_add(stride.checked_mul(size - 1).ok_or_else(overflow)?)
+                .ok_or_else(overflow)?;
+        }
+        let src = self
+            .storage
+            .0
+            .reinterpret::<u32>(self.storage.len_bytes() / 4)?;
+        let out = dst
+            .storage
+            .0
+            .reinterpret::<u32>(dst.storage.len_bytes() / 4)?;
+        let body = format!(
+            "@group(0) @binding(0) var<storage,read> src:array<u32>;
+            @group(0) @binding(1) var<storage,read_write> dst:array<u32>;
+            fn compute_at(i:u32) {{ if i<{}u {{ dst[{}]=src[{}]; }} }}",
+            gpu_index(self.numel)?,
+            dst.linear_offset()?,
+            self.linear_offset()?
+        );
+        let kernel = gpu.linear_kernel(&body)?;
+        gpu.dispatch(&kernel)
+            .bind(0, &src)
+            .bind(1, &out)
+            .workgroups(gpu.linear_grid(self.numel)?)
+            .submit()?;
+        Ok(())
+    }
+
     /// Enqueue FP32 scalar addition and return a contiguous tensor on the same device.
     pub fn add_scalar_f32(&self, value: f32) -> Result<Self> {
         self.binary_scalar_f32(value, BinaryOp::Add)
@@ -699,6 +754,117 @@ impl TensorDesc {
         )
     }
 
+    /// Strided batched contraction, with the batch index mapped to workgroup Z.
+    pub fn bmm_f32(&self, other: &Self) -> Result<Self> {
+        let gpu = self.device();
+        gpu.same(other.device(), "right batch")?;
+        let ([batch, m, k], [batch_b, k_b, n]) = (self.shape.as_slice(), other.shape.as_slice())
+        else {
+            return Err(argument("bmm requires two rank-three inputs"));
+        };
+        if batch != batch_b || k != k_b || self.dtype != DType::F32 || other.dtype != DType::F32 {
+            return Err(argument("bmm requires compatible FP32 batches"));
+        }
+        let (batch, m, k, n) = (*batch, *m, *k, *n);
+        let shape = vec![batch, m, n];
+        let len = element_count(&shape)?;
+        gpu_index(len)?;
+        let out: Buffer<f32> = gpu.allocate(len)?;
+        let output = Self::with_format(
+            StorageHandle::from_buffer(&out)?,
+            shape,
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )?;
+        if len == 0 {
+            return Ok(output);
+        }
+        if k == 0 {
+            output.fill_f32(0.0)?;
+            return Ok(output);
+        }
+        let a = self
+            .storage
+            .0
+            .reinterpret::<f32>(self.storage.len_bytes() / 4)?;
+        let b = other
+            .storage
+            .0
+            .reinterpret::<f32>(other.storage.len_bytes() / 4)?;
+        let limits = &gpu.capabilities().limits;
+        let large = limits.max_compute_invocations_per_workgroup >= 256
+            && limits.max_compute_workgroup_size_x >= 16
+            && limits.max_compute_workgroup_size_y >= 16;
+        let transposed = other.strides == [k * n, 1, k]
+            && other.storage_offset == 0
+            && other.storage.len_bytes() / 4 == other.numel;
+        if large
+            && gpu.0.core.shared_memory >= 8192
+            && m >= 64
+            && n >= 64
+            && k >= 32
+            && n.is_multiple_of(4)
+            && k.is_multiple_of(4)
+            && self.is_packed()
+            && (other.is_packed() || transposed)
+        {
+            let kernel = gpu.gemm_kernel(
+                include_str!("../shaders/matmul_register.wgsl"),
+                &[
+                    ("m", m as f64),
+                    ("n", n as f64),
+                    ("k", k as f64),
+                    ("rhs_transposed", u32::from(transposed).into()),
+                ],
+            )?;
+            gpu.dispatch(&kernel)
+                .bind(0, &a)
+                .bind(1, &b)
+                .bind(2, &out)
+                .workgroups([
+                    gpu_index(n.div_ceil(64))?,
+                    gpu_index(m.div_ceil(64))?,
+                    gpu_index(batch)?,
+                ])
+                .submit()?;
+            return Ok(output);
+        }
+        let tile: usize = if large { 16 } else { 8 };
+        let mut constants = vec![
+            ("m", gpu_index(m)? as f64),
+            ("k", gpu_index(k)? as f64),
+            ("n", gpu_index(n)? as f64),
+            ("tile", tile as f64),
+            ("strided", 1.0),
+        ];
+        for (t, names) in [
+            (self, ["a_base", "a_batch", "a_row", "a_col_stride"]),
+            (other, ["b_base", "b_batch", "b_row_stride", "b_col"]),
+        ] {
+            constants.push((names[0], gpu_index(t.storage_offset)? as f64));
+            for i in 0..3 {
+                let stride = if t.shape[i] == 1 {
+                    0
+                } else {
+                    gpu_index(t.strides[i])?
+                };
+                constants.push((names[i + 1], stride as f64));
+            }
+        }
+        let kernel = gpu.kernel_with(include_str!("../shaders/matmul.wgsl"), "main", &constants)?;
+        gpu.dispatch(&kernel)
+            .bind(0, &a)
+            .bind(1, &b)
+            .bind(2, &out)
+            .workgroups([
+                gpu_index(n.div_ceil(tile))?,
+                gpu_index(m.div_ceil(tile))?,
+                gpu_index(batch)?,
+            ])
+            .submit()?;
+        Ok(output)
+    }
+
     /// Matrix product of two FP32 rank-two tensors, materializing strided operands on device.
     pub fn mm_f32(&self, other: &Self) -> Result<Self> {
         let (output, _) = self.matrix_product(other, false)?;
@@ -943,6 +1109,11 @@ impl TensorDesc {
 
     /// Apply stable FP32 softmax independently to each last-dimension row.
     pub fn softmax_f32(&self, dim: i64) -> Result<Self> {
+        self.softmax_rows_f32(dim, false)
+    }
+
+    /// SDPA requests zero probabilities for rows entirely masked with negative infinity.
+    pub fn softmax_rows_f32(&self, dim: i64, safe: bool) -> Result<Self> {
         let rank = i64::try_from(self.shape.len().max(1)).map_err(|_| overflow())?;
         if dim != -1 && dim != rank - 1 {
             return Err(argument("softmax requires the last dimension"));
@@ -958,7 +1129,11 @@ impl TensorDesc {
             let kernel = gpu.kernel_with(
                 include_str!("../shaders/tensor_softmax.wgsl"),
                 "main",
-                &[("lanes", lanes.into()), ("columns", columns.into())],
+                &[
+                    ("lanes", lanes.into()),
+                    ("columns", columns.into()),
+                    ("safe_rows", u32::from(safe).into()),
+                ],
             )?;
             gpu.dispatch(&kernel)
                 .bind(0, &input)

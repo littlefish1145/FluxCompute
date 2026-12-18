@@ -1,0 +1,94 @@
+import unittest
+import torch
+import torch_flux
+
+
+class Attention(unittest.TestCase):
+    def setUp(self):
+        torch.random.default_generator.manual_seed(71)
+
+    def test_bmm(self):
+        for batch, m, k, n in [(0, 5, 3, 7), (3, 0, 2, 1), (3, 4, 0, 5),
+                               (5, 11, 19, 7), (3, 64, 32, 68), (2, 65, 80, 96)]:
+            left = torch.randn(1, m, 2*k+1)
+            right = torch.randn(batch, n, k)
+            grad = torch.randn(batch, m, n)
+            def run(device):
+                a = left.to(device)[:, :, 1::2].expand(batch, m, k).requires_grad_()
+                b = right.to(device).transpose(1, 2).requires_grad_()
+                start = torch_flux.memory_stats()["dispatches"]
+                out = torch.bmm(a, b)
+                if device == "flux" and out.numel() and k:
+                    self.assertEqual(torch_flux.memory_stats()["dispatches"] - start, 1)
+                grads = torch.autograd.grad(out, (a,b), grad.to(device))
+                return [t.detach().cpu() for t in (out, *grads)]
+            with self.subTest(shape=(batch,m,k,n)):
+                torch.testing.assert_close(run("flux"), run("cpu"), rtol=2e-5, atol=2e-5)
+
+    def test_sdpa(self):
+        vals = [torch.randn(2, 3, n, 16) for n in (9, 13, 13)]
+        grad = torch.randn_like(vals[0])
+        def run(device):
+            q, k, v = [x.to(device).requires_grad_() for x in vals]
+            y = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+            grads = torch.autograd.grad(y, (q,k,v), grad.to(device))
+            return [t.detach().cpu() for t in (y, *grads)]
+        torch.testing.assert_close(run("flux"), run("cpu"), rtol=2e-5, atol=2e-5)
+
+    def test_masks(self):
+        q, k, v = (torch.randn(2, 2, 17, 16) for _ in range(3))
+        g = torch.randn_like(q)
+        mask = torch.zeros(17, 17).masked_fill(torch.ones(17, 17).triu(1).bool(), -torch.inf)
+        mask[3] = -torch.inf
+        def run(device):
+            leaves = [t.to(device).requires_grad_() for t in (q, k, v)]
+            y = torch.nn.functional.scaled_dot_product_attention(*leaves, attn_mask=mask.to(device))
+            grads = torch.autograd.grad(y, leaves, g.to(device))
+            return [t.detach().cpu() for t in (y, *grads)]
+        torch.testing.assert_close(run("flux"), run("cpu"), rtol=2e-5, atol=2e-5)
+
+    def test_register_bmm(self):
+        for transpose in [False, True]:
+            a = torch.randn(3, 67, 36)
+            b = torch.randn(3, 68, 36) if transpose else torch.randn(3, 36, 68)
+            g = torch.randn(3, 67, 68)
+            def run(device):
+                x, y = (t.to(device).requires_grad_() for t in (a, b))
+                z = torch.bmm(x, y.transpose(1, 2) if transpose else y)
+                grads = torch.autograd.grad(z, (x, y), g.to(device))
+                return [t.detach().cpu() for t in (z, *grads)]
+            torch.testing.assert_close(run("flux"), run("cpu"), rtol=2e-5, atol=2e-5)
+
+    def test_transformer(self):
+        import copy
+        model = torch.nn.TransformerEncoderLayer(32, 4, dim_feedforward=64,
+            activation=torch.nn.functional.silu, batch_first=True, dropout=0.0)
+        data, target = torch.randn(3, 11, 32), torch.randn(3, 11, 32)
+        def train(device):
+            net = copy.deepcopy(model).to(device).train()
+            opt = torch.optim.SGD(net.parameters(), lr=0.02, foreach=False)
+            x, y = data.to(device), target.to(device)
+            trace = []
+            for _ in range(2):
+                opt.zero_grad(set_to_none=True)
+                out = net(x)
+                diff = out - y
+                loss = (diff * diff).mean()
+                loss.backward()
+                trace.extend([out.detach(), loss.detach(), *[p.grad for p in net.parameters()]])
+                opt.step()
+            return [t.detach().cpu() for t in [*trace, *net.parameters()]]
+        torch.testing.assert_close(train("flux"), train("cpu"), rtol=5e-5, atol=5e-5)
+
+    def test_gradient_view_copy(self):
+        src = torch.arange(20, dtype=torch.float32).view(4, 5)
+        dst = torch.ones(5, 9).to("flux")
+        alias = dst[:, 1::2].T
+        alias.copy_(src.to("flux"))
+        ref = torch.ones(5, 9)
+        ref[:, 1::2].T.copy_(src)
+        torch.testing.assert_close(dst.cpu(), ref)
+        with self.assertRaises(RuntimeError):
+            dst[:1, :5].expand(4, 5).copy_(src.to("flux"))
+        dst.zero_()
+        torch.testing.assert_close(alias.cpu(), torch.zeros_like(src))

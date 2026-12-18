@@ -201,6 +201,20 @@ pub unsafe extern "C" fn flux_view_read(view: *const FluxView, bytes: *mut u8, l
 /// # Safety
 /// Both storage handles and the view metadata must remain live during the call.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_copy_into_view_f32(
+    src: *const FluxView,
+    dst: *const FluxView,
+) -> i32 {
+    boundary(|| {
+        let src = unsafe { descriptor(src) }?;
+        let dst = unsafe { descriptor(dst) }?;
+        src.copy_into_view_f32(&dst)
+    })
+}
+
+/// # Safety
+/// Both storage handles and view metadata must remain live during the call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_view_copy(view: *const FluxView, dst: *const StorageHandle) -> i32 {
     boundary(|| {
         let source = unsafe { descriptor(view) }?;
@@ -248,6 +262,24 @@ pub unsafe extern "C" fn flux_fill_f32(view: *const FluxView, value: f32) -> i32
 
 /// # Safety
 /// The input views must be valid and `out` must point to a writable storage pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_bmm_f32(
+    left: *const FluxView,
+    right: *const FluxView,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let left = unsafe { descriptor(left) }?;
+        let right = unsafe { descriptor(right) }?;
+        let result = left.bmm_f32(&right)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Views and output must be valid during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_mm_f32(
     left: *const FluxView,
@@ -463,6 +495,22 @@ pub unsafe extern "C" fn flux_affine_norm_f32(
 
 /// # Safety
 /// The input view and output pointer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_safe_softmax_f32(
+    view: *const FluxView,
+    dim: i64,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(view) }?.softmax_rows_f32(dim, true)?;
+        *out = Box::into_raw(Box::new(result.storage().clone()));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The view and output pointer must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_softmax_f32(
     view: *const FluxView,

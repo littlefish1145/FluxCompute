@@ -1,0 +1,14 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU FP32 warmup=10 samples=30
+device op lhs wall_p50_us wall_p95_us host_p50_us dispatches
+flux QK (16, 64, 64) 104.7 131.2 35.5 1
+flux PV (16, 64, 64) 90.0 117.9 27.1 1
+cuda QK (16, 64, 64) 36.3 42.0 23.0 None
+cuda PV (16, 64, 64) 29.2 37.3 16.6 None
+flux QK (16, 128, 64) 144.9 186.4 31.6 1
+flux PV (16, 128, 128) 132.6 161.5 27.2 1
+cuda QK (16, 128, 64) 32.1 35.1 12.4 None
+cuda PV (16, 128, 128) 32.1 44.6 13.1 None
+flux QK (16, 256, 64) 370.6 387.7 42.6 1
+flux PV (16, 256, 256) 323.5 362.5 35.3 1
+cuda QK (16, 256, 64) 64.6 97.9 24.2 None
+cuda PV (16, 256, 256) 56.5 61.8 14.7 None

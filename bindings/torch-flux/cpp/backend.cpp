@@ -267,6 +267,11 @@ at::Tensor& flux_copy(at::Tensor& dst, const at::Tensor& src, bool /*non_blockin
     if (dst.is_same(src) || dst.numel() == 0) return dst;
 
     if (dst.device().type() == device_type) {
+        if (!full_storage(dst) && src.device().type() == device_type) {
+            auto source = describe(src), dest = describe(dst);
+            check(flux_copy_into_view_f32(&source, &dest));
+            return dst;
+        }
         TORCH_CHECK(full_storage(dst), "FluxCompute copy destination must cover contiguous storage");
         auto* storage = storage_handle(dst);
         if (src.device().is_cpu()) {
@@ -372,6 +377,13 @@ at::Tensor reduce(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
     return from_storage(result, {}, at::kFloat);
 }
 
+at::Tensor bmm(const at::Tensor& self, const at::Tensor& other) {
+    const auto left = describe(self);
+    const auto right = describe(other);
+    FluxStorage* result = nullptr;
+    check(flux_bmm_f32(&left, &right, &result));
+    return from_storage(result, {self.size(0), self.size(1), other.size(2)}, at::kFloat);
+}
 at::Tensor mm(const at::Tensor& self, const at::Tensor& other) {
     const auto left = describe(self);
     const auto right = describe(other);
@@ -526,6 +538,15 @@ at::Tensor flux_softmax_backward(const at::Tensor& grad, const at::Tensor& out,
     return out * (grad - (grad * out).sum({dim}, true));
 }
 
+at::Tensor safe_rows(const at::Tensor& x, int64_t dim, std::optional<at::ScalarType> dtype) {
+    TORCH_CHECK_NOT_IMPLEMENTED(x.scalar_type() == at::kFloat && dtype.value_or(at::kFloat) == at::kFloat,
+                                "FluxCompute safe softmax requires FP32");
+    const auto input = describe(x);
+    FluxStorage* result = nullptr;
+    check(flux_safe_softmax_f32(&input, dim, &result));
+    return from_storage(result, x.sizes(), at::kFloat);
+}
+
 at::Tensor flux_softmax(const at::Tensor& self, int64_t dim, bool half_to_float) {
     TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() == at::kFloat && !half_to_float,
                                 "FluxCompute softmax requires FP32 input and output");
@@ -537,6 +558,12 @@ at::Tensor flux_softmax(const at::Tensor& self, int64_t dim, bool half_to_float)
     FluxStorage* result = nullptr;
     check(flux_softmax_f32(&input, dim, &result));
     return from_storage(result, self.sizes(), at::kFloat);
+}
+
+at::Tensor& flux_zero(at::Tensor& self) {
+    auto output = describe(self);
+    check(flux_fill_f32(&output, 0.0f));
+    return self;
 }
 
 at::Tensor& fill(at::Tensor& self, const at::Scalar& value) {
@@ -583,13 +610,16 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("mean.dim", TORCH_FN(reduce_axes<FLUX_MEAN>));
     ops.impl("sum", TORCH_FN(reduce<FLUX_SUM>));
     ops.impl("mean", TORCH_FN(reduce<FLUX_MEAN>));
+    ops.impl("bmm", TORCH_FN(bmm));
     ops.impl("mm", TORCH_FN(mm));
     ops.impl("addmm", TORCH_FN(addmm));
     ops.impl("gelu", TORCH_FN(gelu));
     ops.impl("native_layer_norm", TORCH_FN(flux_layer_norm));
     ops.impl("native_layer_norm_backward", TORCH_FN(flux_layer_norm_backward));
     ops.impl("_softmax_backward_data", TORCH_FN(flux_softmax_backward));
+    ops.impl("_safe_softmax", TORCH_FN(safe_rows));
     ops.impl("_softmax", TORCH_FN(flux_softmax));
+    ops.impl("zero_", TORCH_FN(flux_zero));
     ops.impl("fill_.Scalar", TORCH_FN(fill));
 }
 
