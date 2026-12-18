@@ -371,6 +371,36 @@ pub unsafe extern "C" fn flux_binary_f32(
 }
 
 /// # Safety
+/// Destination and the operand views required by the selected operation must remain valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_update_f32(
+    op: u32,
+    dst: *const FluxView,
+    a: *const FluxView,
+    b: *const FluxView,
+    c: f32,
+) -> i32 {
+    use fluxcompute::UpdateOp;
+    boundary(|| {
+        let dst = unsafe { descriptor(dst) }?;
+        let (op, count) = match op {
+            0 => (UpdateOp::Scale, 0),
+            1 => (UpdateOp::Shift, 0),
+            2 => (UpdateOp::Lerp, 1),
+            3 => (UpdateOp::AddMul, 2),
+            4 => (UpdateOp::AddDiv, 2),
+            _ => return Err(invalid("invalid update op")),
+        };
+        let inputs = [a, b]
+            .into_iter()
+            .take(count)
+            .map(|v| unsafe { descriptor(v) })
+            .collect::<Result<Vec<_>>>()?;
+        dst.update_f32(op, c, &inputs)
+    })
+}
+
+/// # Safety
 /// The view and output pointer must remain valid during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flux_binary_scalar_f32(

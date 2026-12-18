@@ -1,0 +1,6 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU FP32 warmup=10 samples=30
+device numel first_us wall_p50_us wall_p95_us host_p50_us dispatches
+flux 4096 149924.9 17754.8 19456.7 17738.7 14.0
+cuda 4096 225789.7 210.3 424.7 169.3 None
+flux 1048576 37188.6 660.7 998.1 566.3 14.0
+cuda 1048576 1230.4 143.8 157.3 106.7 None

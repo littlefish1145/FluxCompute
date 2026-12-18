@@ -31,6 +31,7 @@ pub use kernel::Kernel;
 pub use memory::StorageStats;
 pub use profiler::Profile;
 pub use stream::{Stream, StreamArray};
+pub use tensor::UpdateOp;
 pub use tensor::{BinaryOp, DType, MemoryFormat, StorageHandle, TensorDesc, UnaryOp};
 
 pub mod prelude {

@@ -8,6 +8,12 @@
     "f32": ["f32"]
   },
   "operators": [
+    {"schema":"aten::mul_.Scalar","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
+    {"schema":"aten::mul_.Tensor","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
+    {"schema":"aten::add_.Scalar","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
+    {"schema":"aten::lerp_.Scalar","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
+    {"schema":"aten::addcmul_","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
+    {"schema":"aten::addcdiv_","mode":"native_gpu","dtype_set":"f32","layout":"packed destination, equal shapes tested","backward":"unverified","test":"test_explicit_overloads","performance_case":null},
     {"schema":"aten::bmm","mode":"native_gpu","dtype_set":"f32","layout":"rank three, nonnegative strides","backward":"tested first order","test":"test_bmm","performance_case":"bench_attention"},
     {"schema":"aten::_safe_softmax","mode":"native_gpu","dtype_set":"f32","layout":"last axis","backward":"tested first order through SDPA","test":"test_masks","performance_case":null},
     {"schema":"aten::zero_","mode":"native_gpu","dtype_set":"f32","layout":"full contiguous destination","backward":"unverified","test":"test_gradient_view_copy","performance_case":null},

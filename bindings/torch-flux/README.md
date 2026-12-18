@@ -102,3 +102,16 @@ tests/bench_attention.py 在 RTX 5060 Laptop 上关闭 CUDA TF32，使用相同�
 |256|PV|323.5|123.0|55.5|
 
 六项仍慢于 CUDA。这里只测独立矩阵乘法，完整注意力仍会物化分数矩阵。后续需测完整 SDPA、设备耗时、峰值显存及二维矩阵的性能回归。
+
+## AdamW 与动态系数
+
+新增 mul_.Scalar、mul_.Tensor、add_.Scalar、lerp_.Scalar、addcmul_、addcdiv_。连续 FP32 的标量更新、插值和乘除加直接写回原缓冲。其他支持的布局通过设备表达式和复制写回。动态系数使用 Vulkan push constant，避免按数值重编译。tests/test_optimizer.py 验证别名、版本计数、非连续源和显式重载。标准 AdamW 使用 foreach=False、fused=False，连续六步对照 CPU 的权重、步数及两个矩估计。37 项 Torch 测试和 23 项 Rust 测试通过。
+
+tests/bench_adam.py 在 RTX 5060 Laptop 上测单个驻留 FP32 参数与固定梯度，前 10 步预热，后 30 步逐步同步，末步对照 CPU。端到端 P50 单位为微秒。4096 和 1048576 个参数按此顺序在同一进程测试，后者可能复用前者的缓存。
+
+|元素数|[组合](../../benchmarks/adam-pre.txt)|[动态系数](../../benchmarks/adam-push.txt)|[原地融合](../../benchmarks/adam-fused.txt)|同轮 CUDA Eager|
+|---|---:|---:|---:|---:|
+|4096|17754.8|479.0|267.6|129.9|
+|1048576|660.7|657.3|320.5|144.5|
+
+每步从 14 次调度降至 8 次，仍慢于 CUDA。未测设备独立耗时、峰值和整模型训练吞吐。没有验证 AMSGrad、foreach、融合版 AdamW 或混合精度。

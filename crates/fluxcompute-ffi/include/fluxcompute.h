@@ -57,6 +57,8 @@ int32_t flux_addmm_f32(const FluxView *bias, const FluxView *left, const FluxVie
 int32_t flux_mm_profiled_f32(const FluxView *left, const FluxView *right, FluxStorage **out, int64_t *gpu_ns);
 int32_t flux_gelu_f32(const FluxView *view, uint32_t approximate_tanh, FluxStorage **out);
 int32_t flux_binary_f32(uint32_t op, const FluxView *left, const FluxView *right, float alpha, FluxStorage **out);
+enum FluxUpdate { FLUX_SCALE, FLUX_SHIFT, FLUX_LERP, FLUX_ADDMUL, FLUX_ADDDIV };
+int32_t flux_update_f32(uint32_t op, const FluxView *dst, const FluxView *a, const FluxView *b, float c);
 int32_t flux_binary_scalar_f32(uint32_t op, const FluxView *view, float scalar, FluxStorage **out);
 int32_t flux_unary_f32(uint32_t op, const FluxView *view, FluxStorage **out);
 int32_t flux_reduce_axes_f32(uint32_t op, const FluxView *view, uint64_t mask, FluxStorage **out);

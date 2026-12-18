@@ -35,6 +35,15 @@ pub enum MemoryFormat {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateOp {
+    Scale,
+    Shift,
+    Lerp,
+    AddMul,
+    AddDiv,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryOp {
     Add,
     Sub,
@@ -450,6 +459,80 @@ impl TensorDesc {
     /// Enqueue FP32 scalar addition and return a contiguous tensor on the same device.
     pub fn add_scalar_f32(&self, value: f32) -> Result<Self> {
         self.binary_scalar_f32(value, BinaryOp::Add)
+    }
+
+    /// A coefficient is dynamic. Only the scalar expression and lane count specialize the pipeline.
+    pub fn update_f32(&self, op: UpdateOp, coefficient: f32, inputs: &[Self]) -> Result<()> {
+        let gpu = self.device();
+        let (arity, expr) = match op {
+            UpdateOp::Scale => (0, "x * c"),
+            UpdateOp::Shift => (0, "x + c"),
+            UpdateOp::Lerp => (
+                1,
+                "select(a - (a-x) * (Value(1.0)-c), x + (a-x)*c, abs(scale)<0.5)",
+            ),
+            UpdateOp::AddMul => (2, "x + (c * a) * b"),
+            UpdateOp::AddDiv => (2, "x + (c * a) / b"),
+        };
+        if self.dtype != DType::F32 || !self.is_packed() || inputs.len() != arity {
+            return Err(argument("invalid FP32 update destination or arity"));
+        }
+        for t in inputs {
+            gpu.same(t.device(), "update operand")?;
+            if t.dtype != DType::F32
+                || t.shape != self.shape
+                || !t.is_packed()
+                || (self.numel != 0 && t.storage.shares_allocation(&self.storage))
+            {
+                return Err(argument(
+                    "update requires packed FP32 inputs separate from destination",
+                ));
+            }
+        }
+        if self.numel == 0 {
+            return Ok(());
+        }
+        let (ty, lanes) = if self.numel.is_multiple_of(4) {
+            ("vec4<f32>", 4)
+        } else {
+            ("f32", 1)
+        };
+        let mut body = format!(
+            "alias Value = {ty};
+            var<push_constant> scale:f32;
+            @group(0) @binding(0) var<storage,read_write> dst:array<Value>;"
+        );
+        let mut loads = String::new();
+        for (i, name) in ["a", "b"].iter().take(arity).enumerate() {
+            writeln!(
+                body,
+                "@group(0) @binding({}) var<storage,read> src_{name}:array<Value>;",
+                i + 1
+            )
+            .unwrap();
+            writeln!(loads, "let {name}=src_{name}[i];").unwrap();
+        }
+        writeln!(
+            body,
+            "fn compute_at(i:u32) {{
+            if i>=arrayLength(&dst) {{return;}}
+            let x=dst[i]; let c=Value(scale); {loads}
+            dst[i]={expr};
+        }}"
+        )
+        .unwrap();
+        let kernel = gpu.linear_kernel(&body)?;
+        let mut command = gpu
+            .dispatch(&kernel)
+            .push_f32(coefficient)
+            .bind(0, &self.storage.0);
+        for (i, t) in inputs.iter().enumerate() {
+            command = command.bind(i as u32 + 1, &t.storage.0);
+        }
+        command
+            .workgroups(gpu.linear_grid(self.numel / lanes)?)
+            .submit()?;
+        Ok(())
     }
 
     pub fn binary_scalar_f32(&self, value: f32, op: BinaryOp) -> Result<Self> {

@@ -345,6 +345,11 @@ at::Tensor binary_tensor_alpha(const at::Tensor& self, const at::Tensor& other, 
 at::Tensor& flux_add_inplace(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
     TORCH_CHECK(full_storage(self), "FluxCompute add_ requires full contiguous storage");
     TORCH_CHECK(self.scalar_type() == at::kFloat, "FluxCompute add_ requires FP32");
+    if (other.device().is_cpu() && other.dim() == 0) {
+        const auto dst = describe(self);
+        check(flux_update_f32(FLUX_SHIFT, &dst, nullptr, nullptr, other.item().toFloat()*alpha.toFloat()));
+        return self;
+    }
     auto result = binary_tensor_alpha<FLUX_ADD>(self, other, alpha);
     return flux_copy(self, result, false);
 }
@@ -357,6 +362,55 @@ at::Tensor binary_scalar(const at::Tensor& self, const at::Scalar& other) {
 template <FluxBinaryOp op>
 at::Tensor binary_tensor(const at::Tensor& self, const at::Tensor& other) {
     return binary_tensor_alpha<op>(self, other, 1);
+}
+
+bool direct_operand(const at::Tensor& x, const at::Tensor& y) {
+    return x.device() == y.device() && x.sizes() == y.sizes() && full_storage(x) &&
+           full_storage(y) && !x.is_alias_of(y);
+}
+
+at::Tensor& scalar_update(at::Tensor& x, FluxUpdate op, float value) {
+    const auto dst = describe(x);
+    check(flux_update_f32(op, &dst, nullptr, nullptr, value));
+    return x;
+}
+
+at::Tensor& update_mul(at::Tensor& x, const at::Tensor& y) {
+    if (full_storage(x) && y.device().is_cpu() && y.dim() == 0)
+        return scalar_update(x, FLUX_SCALE, y.item().toFloat());
+    return flux_copy(x, binary_tensor<FLUX_MUL>(x, y), false);
+}
+
+at::Tensor& update_mul_scalar(at::Tensor& x, const at::Scalar& y) {
+    if (full_storage(x)) return scalar_update(x, FLUX_SCALE, y.toFloat());
+    return flux_copy(x, binary_scalar<FLUX_MUL>(x, y), false);
+}
+
+at::Tensor& update_add_scalar(at::Tensor& x, const at::Scalar& y, const at::Scalar& alpha) {
+    if (full_storage(x)) return scalar_update(x, FLUX_SHIFT, y.toFloat() * alpha.toFloat());
+    return flux_copy(x, binary_scalar_alpha<FLUX_ADD>(x, y, alpha), false);
+}
+
+at::Tensor& update_lerp(at::Tensor& x, const at::Tensor& y, const at::Scalar& weight) {
+    const auto w = weight.toFloat();
+    if (direct_operand(x, y)) {
+        const auto dst = describe(x), a = describe(y);
+        check(flux_update_f32(FLUX_LERP, &dst, &a, nullptr, w));
+        return x;
+    }
+    auto delta = y - x;
+    return flux_copy(x, std::abs(w) < 0.5f ? x + delta * w : y - delta * (1.0f - w), false);
+}
+
+template<bool divide>
+at::Tensor& update_product(at::Tensor& x, const at::Tensor& a, const at::Tensor& b, const at::Scalar& value) {
+    if (direct_operand(x, a) && direct_operand(x, b)) {
+        const auto dst = describe(x), lhs = describe(a), rhs = describe(b);
+        check(flux_update_f32(divide ? FLUX_ADDDIV : FLUX_ADDMUL, &dst, &lhs, &rhs, value.toFloat()));
+        return x;
+    }
+    auto scaled = a * value;
+    return flux_copy(x, x + (divide ? scaled / b : scaled * b), false);
 }
 
 template <FluxUnaryOp op>
@@ -584,6 +638,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("_local_scalar_dense", TORCH_FN(local_scalar));
     ops.impl("add.Scalar", TORCH_FN(binary_scalar_alpha<FLUX_ADD>));
     ops.impl("add.Tensor", TORCH_FN(binary_tensor_alpha<FLUX_ADD>));
+    ops.impl("mul_.Scalar", TORCH_FN(update_mul_scalar));
+    ops.impl("mul_.Tensor", TORCH_FN(update_mul));
+    ops.impl("add_.Scalar", TORCH_FN(update_add_scalar));
+    ops.impl("lerp_.Scalar", TORCH_FN(update_lerp));
+    ops.impl("addcmul_", TORCH_FN(update_product<false>));
+    ops.impl("addcdiv_", TORCH_FN(update_product<true>));
     ops.impl("add_.Tensor", TORCH_FN(flux_add_inplace));
     ops.impl("sub.Scalar", TORCH_FN(binary_scalar_alpha<FLUX_SUB>));
     ops.impl("sub.Tensor", TORCH_FN(binary_tensor_alpha<FLUX_SUB>));
