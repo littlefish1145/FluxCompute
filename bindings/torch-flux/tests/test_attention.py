@@ -103,9 +103,15 @@ class Attention(unittest.TestCase):
             torch.testing.assert_close(dst.cpu(), ref, rtol=0, atol=0)
 
     def test_amp_encoder(self):
+        for activation, depth in [(torch.nn.functional.silu, 1), ("gelu", 2), ("relu", 2)]:
+            with self.subTest(activation=activation):
+                self.check_amp_encoder(activation, depth)
+
+    def check_amp_encoder(self, activation, depth):
         import copy
-        model = torch.nn.TransformerEncoderLayer(32, 4, 64, dropout=0.,
-            activation=torch.nn.functional.silu, batch_first=True)
+        model = torch.nn.Sequential(*[
+            torch.nn.TransformerEncoderLayer(32, 4, 64, dropout=0.,
+                activation=activation, batch_first=True) for _ in range(depth)])
         batches = [(torch.randn(b, n, 32), torch.randn(b, n, 32))
                    for b, n in [(3, 11), (1, 7), (2, 16)]]
 
@@ -126,3 +132,21 @@ class Attention(unittest.TestCase):
             return [t.detach().cpu() for t in [*trace, *net.parameters()]]
 
         torch.testing.assert_close(train("flux"), train("cpu"), rtol=0.003, atol=0.001)
+
+    def test_activation_vjp(self):
+        for size in [0, 1, 512, 513]:
+            data = torch.randn(size, 3) * 3
+            if size:
+                data[0] = torch.tensor([-9., 0., 9.])
+            grad = torch.randn_like(data)
+            for op in (torch.relu, torch.nn.GELU(), torch.nn.GELU("tanh")):
+                def run(device):
+                    x = data.to(device).T.requires_grad_()
+                    y = op(x)
+                    return y.detach().cpu(), torch.autograd.grad(y, x, grad.to(device).T)[0].cpu()
+                with self.subTest(op=op, size=size):
+                    torch.testing.assert_close(run("flux"), run("cpu"), rtol=2e-5, atol=2e-6)
+        x = torch.tensor([-2., 0., 1., 2., float("nan")])
+        g = torch.tensor([float("nan"), 2., 3., 4., 5.])
+        op = torch.ops.aten.threshold_backward.default
+        torch.testing.assert_close(op(g.to("flux"), x.to("flux"), 1.).cpu(), op(g, x, 1.))

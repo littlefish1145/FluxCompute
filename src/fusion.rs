@@ -54,6 +54,7 @@ enum Node {
     Scalar(f32),
     Unary(&'static str, Expr),
     Binary(&'static str, Expr, Expr),
+    SelectLe(Expr, Expr, Expr, Expr),
     Map(MapKernel, Expr),
 }
 
@@ -150,6 +151,21 @@ impl Expr {
         self.gpu()?.eval(self)
     }
 
+    /// Choose a value per element. Unordered comparisons take the false branch.
+    pub fn select_le(
+        self,
+        rhs: impl Into<Expr>,
+        yes: impl Into<Expr>,
+        no: impl Into<Expr>,
+    ) -> Self {
+        Self(Arc::new(Node::SelectLe(
+            self,
+            rhs.into(),
+            yes.into(),
+            no.into(),
+        )))
+    }
+
     pub fn map(self, kernel: MapKernel) -> Self {
         Self(Arc::new(Node::Map(kernel, self)))
     }
@@ -185,6 +201,7 @@ impl Expr {
                 Node::Input(buffer) => return Ok(&buffer.gpu),
                 Node::Unary(_, child) | Node::Map(_, child) => pending.push(child),
                 Node::Binary(_, lhs, rhs) => pending.extend([rhs, lhs]),
+                Node::SelectLe(a, b, t, f) => pending.extend([f, t, b, a]),
                 Node::Scalar(_) => {}
             }
         }
@@ -218,6 +235,7 @@ enum Scalar {
     Literal(u32),
     Unary(&'static str, usize),
     Binary(&'static str, usize, usize),
+    SelectLe(usize, usize, usize, usize),
     Call(MapKernel, usize),
 }
 
@@ -279,6 +297,12 @@ impl Lower<'_> {
                 let rhs = self.visit(rhs, depth + 1)?;
                 Scalar::Binary(op, lhs, rhs)
             }
+            Node::SelectLe(a, b, t, f) => Scalar::SelectLe(
+                self.visit(a, depth + 1)?,
+                self.visit(b, depth + 1)?,
+                self.visit(t, depth + 1)?,
+                self.visit(f, depth + 1)?,
+            ),
             Node::Map(map, input) => {
                 self.has_map = true;
                 let input = self.visit(input, depth + 1)?;
@@ -319,6 +343,7 @@ impl MapPlan {
                     "min" | "max" => format!("{op}(v{lhs}, v{rhs})"),
                     _ => format!("v{lhs} {op} v{rhs}"),
                 },
+                Scalar::SelectLe(a, b, t, f) => format!("select(v{f}, v{t}, v{a} <= v{b})"),
                 Scalar::Call(map, input) => {
                     writeln!(
                         source,

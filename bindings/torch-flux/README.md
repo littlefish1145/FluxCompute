@@ -198,3 +198,12 @@ AMP 下高秩带偏置的 Linear 先整理为连续布局，复用 addmm。SDPA 
 相同形状且占满连续存储的半精度加减乘除使用一个 Map，每线程解包两个元素，在 FP32 下运算并一次舍入写回。加减的 alpha 走推送常量。广播和非连续输入继续使用显式 FP32 中间张量，add_ 另需写回原存储。test_half_map 覆盖空输入、奇数长度、非有限值、原地相加和派发计数。验证层下 Torch 49 项、Rust 27 项通过，Rust 大池测试本轮跳过。
 
 RTX 5060 Laptop 上 tests/bench_half_add.py 对设备常驻输入先核对 CPU，预热 10 次，同步计时 30 次。benchmarks/half-add-before.txt 和 half-add-after.txt 记录全部样本组统计。三组加法派发均由 4 降至 1，同步中位数依次从 200.9、185.6、189.4 降至 89.2、70.7、72.5 微秒，同轮 CUDA Eager 为 16.2、16.5、18.8 微秒。主机调用中位数 43.7、32.9、24.3 微秒，均超过 CUDA 同步延迟。下一步需分离提交与等待成本；本次未测独立 GPU 时间、显存流量或整层训练加速比。
+
+### ReLU 和 GELU 的反向传播
+
+Expr::select_le 将比较和条件选择编入 Map 或 Map→Reduce。threshold_backward 使用此路径，输入等于阈值时返回零，NaN 比较为假。GELU 的默认前向和一阶导数共用正态 CDF 尾部多项式，替代独立前向 WGSL。tanh 模式按对应近似求导。当前梯度接口要求同形 FP32 输入，非连续输入先整理，尚未验证高阶梯度。
+
+test_activation_vjp 比较 CPU 与 Vulkan 的空输入、转置、随机值、零点和尾部。test_amp_encoder 额外测试两个连续 TransformerEncoderLayer，分别使用 ReLU 和 GELU，dropout 为零，三组动态输入逐步比较 CPU FP32 与 Flux AMP 的输出、损失、输入梯度、全部参数梯度和 SGD 更新结果。未覆盖非零 dropout 或完整语言模型。
+
+tests/bench_activation.py 在 RTX 5060 Laptop 上使用设备常驻 FP32 数据，核对 CPU 后预热 10 次，每组同步测量 30 次。benchmarks/torch-activation.txt 保存三组形状的主机与墙钟统计。对于 3×11×64，ReLU、默认 GELU、tanh GELU 的反向各派发一次，同步中位数为 75.0、87.5、75.7 微秒，CUDA Eager 为 19.8、14.6、15.2 微秒。主机调用中位数为 39.6、48.5、35.2 微秒，需继续分析调度与提交开销。未独立测量 GPU 时间或训练吞吐量。
+本轮启用 Vulkan 验证层，Torch 50 项与 Rust 27 项通过，大显存池测试跳过，日志无 VUID。

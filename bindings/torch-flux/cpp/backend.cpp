@@ -507,6 +507,18 @@ at::Tensor addmm(const at::Tensor& self, const at::Tensor& left, const at::Tenso
     return from_storage(result, {left.size(0), right.size(1)}, left.scalar_type());
 }
 
+at::Tensor flux_gelu_backward(const at::Tensor& grad, const at::Tensor& x, c10::string_view mode) {
+    TORCH_CHECK(mode == "none" || mode == "tanh", "Invalid GELU approximation mode");
+    TORCH_CHECK(grad.sizes() == x.sizes() && grad.scalar_type() == at::kFloat, "Expected matching FP32 gradients");
+    return mode == "none" ? binary_tensor<FLUX_GELU_BACKWARD>(grad, x)
+                          : binary_tensor<FLUX_GELU_TANH_BACKWARD>(grad, x);
+}
+
+at::Tensor flux_threshold_backward(const at::Tensor& grad, const at::Tensor& x, const at::Scalar& threshold) {
+    TORCH_CHECK(grad.sizes() == x.sizes() && grad.scalar_type() == at::kFloat, "Expected matching FP32 gradients");
+    return binary_tensor_alpha<FLUX_THRESHOLD_BACKWARD>(grad, x, threshold);
+}
+
 at::Tensor gelu(const at::Tensor& self, c10::string_view approximate) {
     TORCH_CHECK(approximate == "none" || approximate == "tanh", "Invalid GELU approximation mode");
     const auto input = describe(self);
@@ -745,6 +757,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("bmm", TORCH_FN(bmm));
     ops.impl("mm", TORCH_FN(mm));
     ops.impl("addmm", TORCH_FN(addmm));
+    ops.impl("gelu_backward", TORCH_FN(flux_gelu_backward));
+    ops.impl("threshold_backward", TORCH_FN(flux_threshold_backward));
     ops.impl("gelu", TORCH_FN(gelu));
     ops.impl("native_layer_norm", TORCH_FN(flux_layer_norm));
     ops.impl("native_layer_norm_backward", TORCH_FN(flux_layer_norm_backward));

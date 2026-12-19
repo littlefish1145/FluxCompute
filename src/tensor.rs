@@ -861,14 +861,7 @@ impl TensorDesc {
 
     /// SiLU saves the input; sigmoid and tanh save the forward output.
     pub fn activation_backward_f32(&self, saved: &Self, op: UnaryOp) -> Result<Self> {
-        self.device().same(saved.device(), "saved activation")?;
-        if self.shape != saved.shape {
-            return Err(argument(
-                "activation gradient and saved tensor shapes differ",
-            ));
-        }
-        let g = Expr::from(self.packed_f32()?);
-        let x = Expr::from(saved.packed_f32()?);
+        let (g, x) = self.gradient_inputs(saved)?;
         let grad = match op {
             UnaryOp::Silu => {
                 let s = x.clone().sigmoid();
@@ -1496,27 +1489,45 @@ impl TensorDesc {
                 MemoryFormat::Contiguous,
             );
         }
-        let packed = self.packed()?;
-        let input = packed.storage.0.reinterpret::<f32>(self.numel)?;
-        let gpu = self.device();
-        let output = if approximate_tanh {
-            gpu.gelu(&input)?
+        let x = Expr::from(self.packed_f32()?);
+        let y = if approximate_tanh {
+            x.gelu()
         } else {
-            let output: Buffer<f32> = gpu.allocate(self.numel)?;
-            let kernel = gpu.linear_kernel(include_str!("../shaders/gelu.wgsl"))?;
-            gpu.dispatch(&kernel)
-                .bind(0, &input)
-                .bind(1, &output)
-                .workgroups(gpu.linear_grid(self.numel)?)
-                .submit()?;
-            output
+            x.clone() * normal_cdf(x)
         };
-        Self::with_format(
-            StorageHandle::from_buffer(&output)?,
-            self.shape.clone(),
-            self.dtype,
-            MemoryFormat::Contiguous,
-        )
+        self.evaluate_f32(&y, self.shape.clone())
+    }
+
+    /// First-order GELU derivative for the normal CDF and tanh approximations.
+    pub fn gelu_backward_f32(&self, saved: &Self, tanh: bool) -> Result<Self> {
+        let (g, x) = self.gradient_inputs(saved)?;
+        let square = x.clone().square();
+        let slope = if tanh {
+            let u = (0.79788456f32 * (x.clone() + 0.044715f32 * square.clone() * x.clone())).tanh();
+            let du = 0.79788456f32 * (1.0f32 + 0.134145f32 * square);
+            0.5f32 * (1.0f32 + u.clone()) + 0.5f32 * x * (1.0f32 - u.square()) * du
+        } else {
+            normal_cdf(x.clone()) + x * 0.3989423f32 * (-0.5f32 * square).exp()
+        };
+        self.evaluate_f32(&(g * slope), self.shape.clone())
+    }
+
+    pub fn threshold_backward_f32(&self, saved: &Self, threshold: f32) -> Result<Self> {
+        let (g, x) = self.gradient_inputs(saved)?;
+        self.evaluate_f32(&x.select_le(threshold, 0.0f32, g), self.shape.clone())
+    }
+
+    fn gradient_inputs(&self, saved: &Self) -> Result<(Expr, Expr)> {
+        self.device().same(saved.device(), "saved activation")?;
+        if self.shape != saved.shape {
+            return Err(argument(
+                "activation gradient and saved tensor shapes differ",
+            ));
+        }
+        Ok((
+            Expr::from(self.packed_f32()?),
+            Expr::from(saved.packed_f32()?),
+        ))
     }
 
     fn row_schedule(&self, cols: u32) -> Result<(u32, u32, [u32; 3])> {
@@ -1893,4 +1904,18 @@ fn argument(message: &str) -> Error {
 
 fn overflow() -> Error {
     argument("tensor size or address overflow")
+}
+
+// Approximate erfc in the smaller tail to avoid cancellation for negative inputs.
+fn normal_cdf(x: Expr) -> Expr {
+    let z = x.clone().abs() * std::f32::consts::FRAC_1_SQRT_2;
+    let t = 1.0f32 / (1.0f32 + 0.3275911f32 * z.clone());
+    let p = ((((1.061405429f32 * t.clone() - 1.453152027f32) * t.clone() + 1.421413741f32)
+        * t.clone()
+        - 0.284496736f32)
+        * t.clone()
+        + 0.254829592f32)
+        * t;
+    let tail = 0.5f32 * p * (-1.0f32 * z.square()).exp();
+    x.select_le(0.0f32, tail.clone(), 1.0f32 - tail)
 }

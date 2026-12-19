@@ -165,6 +165,11 @@ fn foreign_device_and_empty() -> Result<()> {
     assert!(gpu.mean(&empty).is_err());
     assert!(gpu.add(&empty, &a).is_err());
     assert_eq!(gpu.eval_n(&Expr::from(-2.5), 3)?.read()?, [-2.5; 3]);
+    let keys = gpu.upload(&[-2.0f32, 0.0, 1.0, f32::NAN, 2.0])?;
+    let values = gpu.upload(&[f32::NAN, 8.0, 3.0, 4.0, 5.0])?;
+    let selected = Expr::from(&keys).select_le(0.0f32, 0.0f32, &values);
+    assert_eq!(selected.clone().eval()?.read()?, [0., 0., 3., 4., 5.]);
+    assert_eq!(selected.sum().eval()?.read()?, [12.]);
     let kernel = gpu.kernel("@compute @workgroup_size(1) fn main() {}")?;
     gpu.dispatch(&kernel).submit()?.wait()?;
     assert!(matches!(

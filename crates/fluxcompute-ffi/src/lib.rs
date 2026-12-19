@@ -400,6 +400,8 @@ pub unsafe extern "C" fn flux_binary_f32(
             4 => left.activation_backward_f32(&right, UnaryOp::Silu),
             5 => left.activation_backward_f32(&right, UnaryOp::Sigmoid),
             6 => left.activation_backward_f32(&right, UnaryOp::Tanh),
+            7 => left.threshold_backward_f32(&right, alpha),
+            8 | 9 => left.gelu_backward_f32(&right, op == 9),
             _ if left.dtype() == DType::F16 => left.binary_f16(&right, binary_op(op)?, alpha),
             _ => left.binary_f32(&right, binary_op(op)?, alpha),
         }?;
