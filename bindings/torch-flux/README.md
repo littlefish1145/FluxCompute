@@ -207,3 +207,11 @@ test_activation_vjp 比较 CPU 与 Vulkan 的空输入、转置、随机值、�
 
 tests/bench_activation.py 在 RTX 5060 Laptop 上使用设备常驻 FP32 数据，核对 CPU 后预热 10 次，每组同步测量 30 次。benchmarks/torch-activation.txt 保存三组形状的主机与墙钟统计。对于 3×11×64，ReLU、默认 GELU、tanh GELU 的反向各派发一次，同步中位数为 75.0、87.5、75.7 微秒，CUDA Eager 为 19.8、14.6、15.2 微秒。主机调用中位数为 39.6、48.5、35.2 微秒，需继续分析调度与提交开销。未独立测量 GPU 时间或训练吞吐量。
 本轮启用 Vulkan 验证层，Torch 50 项与 Rust 27 项通过，大显存池测试跳过，日志无 VUID。
+
+### 训练随机数和 Dropout
+
+单设备 Flux 使用 Philox4x32-10。每个非空且 0 < p < 1 的训练调用在互斥锁内领取一个 64 位序号，设备计数器的低位按四元素组索引。torch.manual_seed 会重置种子与序号，torch.flux.get_rng_state() 和 set_rng_state(state) 保存和恢复 16 字节 CPU 状态。当前仅 dropout 使用该状态，未实现独立 torch.Generator。随机序列与 CPU、CUDA 各自独立。
+
+native_dropout 在一次连续 FP32 派发内生成随机数、写布尔掩码并缩放输入。native_dropout_backward 复用掩码。FP16 通过设备上 FP32 转换实现，非连续输入可能需要整理。test_dropout 逐位比较独立整数参考的 4099 个掩码位，覆盖三组概率、空输入、边界概率、转置、反向及状态恢复。双层 GELU Encoder 在 p=0.15 和 AMP 下可重放输出与全部一阶参数梯度，该测试未比较跨设备整网训练轨迹。验证层下 Torch 53 项及 Rust 27 项通过，大显存池用例跳过。
+
+tests/bench_dropout.py 使用同一份 FP32 输入，p=0.25。前向按各设备实际掩码核对 CPU 结果，反向使用同一份布尔掩码。设备常驻，预热 10 次，30 次逐次同步。RTX 5060 Laptop 上 2×9×32 的前向与反向各一次派发，墙钟中位数 80.8 和 75.1 微秒，CUDA Eager 为 19.4 和 20.8 微秒。仅主机调用已达 42.8 和 39.1 微秒，需继续分析提交和分配成本。完整统计见 benchmarks/torch-dropout.txt，不含独立 GPU 时间和主机传输。

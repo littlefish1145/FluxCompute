@@ -38,10 +38,14 @@ def _lazy_init():
         raise RuntimeError("FluxCompute requires a Vulkan 1.2 compute device")
 
 
-def synchronize(device=None):
+def _check_device(device):
     if device is not None and device not in (0, "flux", "flux:0",
                                               torch.device("flux"), torch.device("flux:0")):
         raise ValueError(f"Unknown FluxCompute device {device}")
+
+
+def synchronize(device=None):
+    _check_device(device)
     torch.ops.flux_compute.synchronize()
 
 
@@ -53,3 +57,32 @@ def memory_stats():
 
 def get_amp_supported_dtype():
     return [torch.float16]
+
+
+def _is_in_bad_fork():
+    # Windows uses spawn.
+    return False
+
+
+def manual_seed_all(seed):
+    seed = int(seed)
+    if not -(1 << 63) <= seed < (1 << 64):
+        raise ValueError("Seed outside 64-bit range")
+    torch.ops.flux_compute.set_rng(seed if seed < (1 << 63) else seed - (1 << 64), 0)
+
+
+def get_rng_state(device=None):
+    import struct
+    _check_device(device)
+    return torch.tensor(list(struct.pack("<qq", *torch.ops.flux_compute.get_rng())), dtype=torch.uint8, device="cpu")
+
+
+def set_rng_state(state, device=None):
+    import struct
+    _check_device(device)
+    if state.device.type != "cpu" or state.dtype != torch.uint8 or state.shape != (16,):
+        raise ValueError("Expected 16 CPU bytes of Flux RNG state")
+    torch.ops.flux_compute.set_rng(*struct.unpack("<qq", bytes(state.tolist())))
+
+
+manual_seed_all(torch.initial_seed())

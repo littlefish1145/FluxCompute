@@ -1530,6 +1530,95 @@ impl TensorDesc {
         ))
     }
 
+    /// Generate a dropout mask or reuse one for the VJP. Each invocation owns four bytes.
+    pub fn dropout_f32(
+        &self,
+        saved: Option<&Self>,
+        scale: f32,
+        threshold: u32,
+        seed: u64,
+        call: u64,
+    ) -> Result<(Self, Self)> {
+        let gpu = self.device();
+        gpu_index(self.numel)?;
+        let x = self.packed_f32()?;
+        let words = self.numel.div_ceil(4);
+        let mask = if let Some(view) = saved {
+            gpu.same(view.device(), "dropout mask")?;
+            if view.shape != self.shape || view.dtype != DType::Bool {
+                return Err(argument("dropout requires a matching boolean mask"));
+            }
+            view.packed()?
+        } else {
+            Self::with_format(
+                StorageHandle::from_buffer(&gpu.allocate::<u8>(self.numel)?)?,
+                self.shape.clone(),
+                DType::Bool,
+                MemoryFormat::Contiguous,
+            )?
+        };
+        let y = gpu.allocate::<f32>(self.numel)?;
+        let result = Self::with_format(
+            StorageHandle::from_buffer(&y)?,
+            self.shape.clone(),
+            DType::F32,
+            MemoryFormat::Contiguous,
+        )?;
+        if words > 0 {
+            let bits = mask.storage.0.reinterpret::<u32>(words)?;
+            let (helpers, access, prepare) = if saved.is_some() {
+                ("", "read", "let flags = masks[i];")
+            } else {
+                (
+                    include_str!("../shaders/philox.wgsl"),
+                    "read_write",
+                    r#"
+                    let samples = random4(i,vec2<u32>(p[0],p[1]),vec2<u32>(p[2],p[3]));
+                    var flags = 0u;
+                    for(var j=0u;j<4u;j++) {
+                        if samples[j]>=p[4] && p[5]!=0u { flags |= 1u << (8u*j); }
+                    }
+                    masks[i] = flags;
+                "#,
+                )
+            };
+            let body = format!(
+                r#"{helpers}
+                var<push_constant> p:array<u32,6>;
+                @group(0) @binding(0) var<storage,read> x:array<f32>;
+                @group(0) @binding(1) var<storage,{access}> masks:array<u32>;
+                @group(0) @binding(2) var<storage,read_write> y:array<f32>;
+                fn compute_at(i:u32) {{
+                    if i>=arrayLength(&masks) {{return;}}
+                    {prepare}
+                    for(var lane=0u;lane<4u;lane++) {{
+                        let idx = 4u*i+lane;
+                        if idx<arrayLength(&y) {{
+                            let keep = (flags >> (8u*lane)) & 1u;
+                            y[idx] = x[idx] * f32(keep) * bitcast<f32>(p[5]);
+                        }}
+                    }}
+                }}
+            "#
+            );
+            gpu.dispatch(&gpu.linear_kernel(&body)?)
+                .bind(0, &x)
+                .bind(1, &bits)
+                .bind(2, &y)
+                .push_words(&[
+                    seed as u32,
+                    (seed >> 32) as u32,
+                    call as u32,
+                    (call >> 32) as u32,
+                    threshold,
+                    scale.to_bits(),
+                ])
+                .workgroups(gpu.linear_grid(words)?)
+                .submit()?;
+        }
+        Ok((result, mask))
+    }
+
     fn row_schedule(&self, cols: u32) -> Result<(u32, u32, [u32; 3])> {
         let gpu = self.device();
         let max = 1u32 << gpu.max_linear_width().min(256).ilog2();

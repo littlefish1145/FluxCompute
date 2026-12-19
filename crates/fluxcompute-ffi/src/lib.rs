@@ -682,3 +682,32 @@ pub unsafe extern "C" fn flux_device_stats(out: *mut FluxStats) -> i32 {
         Ok(())
     })
 }
+/// # Safety
+/// Input views must be live. Supply a saved mask for backward or a writable mask output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_dropout_f32(
+    input: *const FluxView,
+    saved: *const FluxView,
+    scale: f32,
+    threshold: u32,
+    seed: u64,
+    call: u64,
+    out: *mut *mut StorageHandle,
+    mask: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let input = unsafe { descriptor(input) }?;
+        let saved = if saved.is_null() {
+            None
+        } else {
+            Some(unsafe { descriptor(saved) }?)
+        };
+        let (y, bits) = input.dropout_f32(saved.as_ref(), scale, threshold, seed, call)?;
+        if saved.is_none() {
+            *unsafe { output(mask) }? = Box::into_raw(Box::new(bits.storage().clone()));
+        }
+        *out = Box::into_raw(Box::new(y.storage().clone()));
+        Ok(())
+    })
+}

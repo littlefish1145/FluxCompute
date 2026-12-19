@@ -1,0 +1,14 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU p=.25 warmup=10 samples=30
+device op shape wall_p50_us wall_p95_us host_p50_us dispatches
+flux forward (2, 9, 32) 80.8 111.0 42.8 1
+flux backward (2, 9, 32) 75.1 112.3 39.1 1
+cuda forward (2, 9, 32) 19.4 40.3 13.2 None
+cuda backward (2, 9, 32) 20.8 37.2 14.0 None
+flux forward (513,) 80.9 107.3 39.7 1
+flux backward (513,) 72.4 93.9 35.1 1
+cuda forward (513,) 19.4 30.9 13.0 None
+cuda backward (513,) 20.6 36.6 14.1 None
+flux forward (1024, 1024) 93.4 162.2 31.9 1
+flux backward (1024, 1024) 87.0 135.2 26.0 1
+cuda forward (1024, 1024) 25.2 26.8 8.7 None
+cuda backward (1024, 1024) 22.0 29.6 8.9 None

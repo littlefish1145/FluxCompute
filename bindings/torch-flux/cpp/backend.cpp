@@ -507,6 +507,52 @@ at::Tensor addmm(const at::Tensor& self, const at::Tensor& left, const at::Tenso
     return from_storage(result, {left.size(0), right.size(1)}, left.scalar_type());
 }
 
+std::mutex rng_mutex;
+uint64_t rng_seed = 0;
+uint64_t rng_call = 0;
+
+void set_rng(int64_t seed, int64_t counter) {
+    std::lock_guard lock(rng_mutex);
+    rng_seed = seed;
+    rng_call = counter;
+}
+
+std::tuple<int64_t,int64_t> get_rng() {
+    std::lock_guard lock(rng_mutex);
+    return {static_cast<int64_t>(rng_seed), static_cast<int64_t>(rng_call)};
+}
+
+std::tuple<at::Tensor,at::Tensor> flux_dropout(const at::Tensor& x, double p, std::optional<bool> training) {
+    TORCH_CHECK(p >= 0 && p <= 1, "dropout probability must be in [0,1]");
+    TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf, "dropout requires FP32 or FP16");
+    if (!training.value_or(true)) p = 0;
+    uint64_t seed = 0, call = 0;
+    if (p > 0 && p < 1 && x.numel()) {
+        std::lock_guard lock(rng_mutex);
+        seed = rng_seed;
+        call = rng_call++;
+    }
+    auto source = x.to(at::kFloat);
+    auto input = describe(source);
+    FluxStorage *out = nullptr, *mask = nullptr;
+    const float scale = p == 1 ? 0.f : static_cast<float>(1. / (1.-p));
+    const uint32_t cutoff = p == 1 ? 0 : static_cast<uint32_t>(p * 4294967296.);
+    check(flux_dropout_f32(&input, nullptr, scale, cutoff, seed, call, &out, &mask));
+    StorageOwner owner(mask, flux_storage_free);
+    auto y = from_storage(out, x.sizes(), at::kFloat);
+    auto bits = from_storage(owner.release(), x.sizes(), at::kBool);
+    return {y.to(x.scalar_type()), bits};
+}
+
+at::Tensor flux_dropout_backward(const at::Tensor& grad, const at::Tensor& mask, double scale) {
+    TORCH_CHECK(grad.scalar_type() == at::kFloat || grad.scalar_type() == at::kHalf, "dropout requires FP32 or FP16");
+    auto source = grad.to(at::kFloat);
+    auto input = describe(source), saved = describe(mask);
+    FluxStorage* out = nullptr;
+    check(flux_dropout_f32(&input, &saved, static_cast<float>(scale), 0, 0, 0, &out, nullptr));
+    return from_storage(out, grad.sizes(), at::kFloat).to(grad.scalar_type());
+}
+
 at::Tensor flux_gelu_backward(const at::Tensor& grad, const at::Tensor& x, c10::string_view mode) {
     TORCH_CHECK(mode == "none" || mode == "tanh", "Invalid GELU approximation mode");
     TORCH_CHECK(grad.sizes() == x.sizes() && grad.scalar_type() == at::kFloat, "Expected matching FP32 gradients");
@@ -757,6 +803,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("bmm", TORCH_FN(bmm));
     ops.impl("mm", TORCH_FN(mm));
     ops.impl("addmm", TORCH_FN(addmm));
+    ops.impl("native_dropout", TORCH_FN(flux_dropout));
+    ops.impl("native_dropout_backward", TORCH_FN(flux_dropout_backward));
     ops.impl("gelu_backward", TORCH_FN(flux_gelu_backward));
     ops.impl("threshold_backward", TORCH_FN(flux_threshold_backward));
     ops.impl("gelu", TORCH_FN(gelu));
@@ -772,6 +820,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
 }
 
 TORCH_LIBRARY(flux_compute, ops) {
+    ops.def("set_rng(int seed, int counter) -> ()", TORCH_FN(set_rng));
+    ops.def("get_rng() -> (int, int)", TORCH_FN(get_rng));
     ops.def("is_available() -> bool", TORCH_FN(available));
     ops.def("synchronize() -> ()", TORCH_FN(synchronize));
     ops.def("stats() -> (int, int, int, int)", TORCH_FN(device_stats));
