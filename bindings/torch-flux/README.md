@@ -277,3 +277,9 @@ RTX 5060 Laptop，tests/bench_embedding.py 对照 CPU，预热 10 次，逐次�
 
 最后一列包含 CPU 索引扫描与上传，其余输入常驻设备。上传对小批次成本显著，后续需测暂存缓冲复用和提交合并。未单独测 GPU 时间、实际流量或峰值。
 本轮启用验证层，Torch 61 项、Rust 27 项通过，未见 VUID，大显存池用例跳过。
+
+### 分类损失
+
+_log_softmax 与 _log_softmax_backward_data 复用末轴行归约，以移位后的 logits 减去指数和的对数。nll_loss_forward 归约每行目标类的负对数概率和权重，nll_loss_backward 将梯度写回目标列。标准 CrossEntropyLoss 支持 FP32 [N,C]、非空类别维、int64 [N] 标签、类别权重、ignore_index、none/sum/mean。Token 批次先展平批次与序列维。AMP 交叉熵提升至 FP32。暂未覆盖单个无批次样本、空间损失、标签平滑或软标签。标签范围无法从上传记录确认时会同步检查错误标志。
+
+test_loss 的 5 项验证层测试通过，覆盖非连续输入、极端 logits、空批次、全忽略、越界、AMP 及两步 Embedding + Encoder + Linear 的 AdamW 对照。按本轮优先级暂未进行性能测试。

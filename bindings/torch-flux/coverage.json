@@ -9,6 +9,10 @@
     "f32": ["f32"]
   },
   "operators": [
+    {"schema":"aten::nll_loss_backward","mode":"native_gpu","dtype_set":"f32","layout":"[N,C], int64 labels, optional weights","backward":"higher order unverified","test":"test_cross_entropy","performance_case":null},
+    {"schema":"aten::nll_loss_forward","mode":"native_gpu","dtype_set":"f32","layout":"[N,C], int64 labels, optional weights","backward":"tested first order","test":"test_nll","performance_case":null},
+    {"schema":"aten::_log_softmax_backward_data","mode":"native_gpu","dtype_set":"f32","layout":"last axis","backward":"higher order unverified","test":"test_log_softmax","performance_case":null},
+    {"schema":"aten::_log_softmax","mode":"native_gpu","dtype_set":"f32","layout":"last axis","backward":"tested first order","test":"test_log_softmax","performance_case":null},
     {"schema":"aten::index_select","mode":"native_gpu","dtype_set":"f32","layout":"any axis, scalar/vector int32/int64 indices","backward":"standalone unverified","test":"test_gather","performance_case":"bench_embedding"},
     {"schema":"aten::embedding_dense_backward","mode":"native_gpu","dtype_set":"f32","layout":"int32/int64 indices, padding and frequency scaling","backward":"higher order unverified","test":"test_dense_embedding","performance_case":"bench_embedding"},
     {"schema":"aten::scaled_dot_product_attention","mode":"native_gpu","dtype_set":"f32","layout":"fused rank 4 matching batch/head/depth, row keys <=2048 depth <=128 subject to scheduling, tiled keys 128..8192 depth 64 with unit last stride and >=8 queries, no explicit mask or dropout, causal optional","backward":"first order, tiled recompute tested by test_compact_vjp","test":"test_short_sdpa","performance_case":"bench_sdpa"},

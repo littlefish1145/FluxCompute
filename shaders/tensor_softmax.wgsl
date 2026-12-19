@@ -1,6 +1,7 @@
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<f32>;
 
+override logarithmic: u32 = 0u;
 override safe_rows: u32 = 0u;
 override lanes: u32;
 override width: u32;
@@ -67,6 +68,13 @@ fn main(
 
     if row >= rows { return; }
     if valid {
+        if logarithmic != 0u {
+            let normalizer = log(bitcast<f32>(scratch[slot]));
+            for (var col = lane; col < columns; col += lanes) {
+                output[base + col] = (input[base + col] - shift) - normalizer;
+            }
+            return;
+        }
         let inverse_total = 1.0 / bitcast<f32>(scratch[slot]);
         if lane < columns { output[base + lane] = first * inverse_total; }
         for (var col = lane + lanes; col < columns; col += lanes) {

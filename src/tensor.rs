@@ -2010,6 +2010,114 @@ impl TensorDesc {
         StorageHandle::from_buffer(&out)
     }
 
+    /// Indexed negative log likelihood. A supplied upstream gradient and weight sum
+    /// select the row-scatter adjoint. Reduction codes follow ATen (none, mean, sum).
+    pub fn row_nll_f32(
+        &self,
+        target: &Self,
+        weight: Option<&Self>,
+        ignore: i64,
+        reduction: u32,
+        verified: bool,
+        backward: Option<(&Self, &Self)>,
+    ) -> Result<(StorageHandle, Option<StorageHandle>)> {
+        let gpu = self.device();
+        gpu.same(target.device(), "labels")?;
+        let [rows, cols] = self.shape[..] else {
+            return Err(argument("expected [rows, classes]"));
+        };
+        if self.dtype != DType::F32
+            || target.dtype != DType::I64
+            || target.shape != [rows]
+            || reduction > 2
+            || cols == 0
+        {
+            return Err(argument("invalid NLL labels, shape or reduction"));
+        }
+        gpu_index(self.numel)?;
+        let params = [
+            gpu_index(rows)?,
+            gpu_index(cols)?,
+            ignore as u32,
+            (ignore as u64 >> 32) as u32,
+            reduction,
+            weight.is_some() as u32,
+        ];
+        let weights = if let Some(w) = weight {
+            gpu.same(w.device(), "class weights")?;
+            if w.shape != [cols] {
+                return Err(argument("invalid class weights"));
+            }
+            Some(w.packed_f32()?)
+        } else {
+            None
+        };
+        let size = if reduction == 0 { rows } else { 1 };
+        if rows == 0 {
+            if backward.is_some() {
+                return Ok((gpu.zeroed_storage(0)?, None));
+            }
+            let loss = if reduction == 1 {
+                StorageHandle::from_buffer(&gpu.upload(&[f32::NAN])?)?
+            } else {
+                gpu.zeroed_storage(size * 4)?
+            };
+            return Ok((loss, Some(gpu.zeroed_storage(4)?)));
+        }
+        let (ids, _) = target.index_words()?;
+        if let Some((grad, total)) = backward {
+            gpu.same(grad.device(), "NLL gradient")?;
+            gpu.same(total.device(), "total weight")?;
+            if grad.numel != size || total.numel != 1 {
+                return Err(argument("invalid NLL gradient shape"));
+            }
+            let grad = grad.packed_f32()?;
+            let total = total.packed_f32()?;
+            let out = gpu.alloc::<f32>(self.numel)?;
+            gpu.dispatch(&gpu.linear_kernel(include_str!("../shaders/row_nll_vjp.wgsl"))?)
+                .bind(0, &grad)
+                .bind(1, &ids)
+                .bind(2, weights.as_ref().unwrap_or(&grad))
+                .bind(3, &out)
+                .bind(4, &total)
+                .push_words(&params)
+                .workgroups(gpu.linear_grid(rows)?)
+                .submit()?;
+            return Ok((StorageHandle::from_buffer(&out)?, None));
+        }
+        let x = self.packed_f32()?;
+        let out = gpu.allocate::<f32>(size)?;
+        let total = gpu.allocate::<f32>(1)?;
+        let bad = if verified {
+            gpu.allocate::<u32>(1)?
+        } else {
+            gpu.alloc::<u32>(1)?
+        };
+        let width = 1u32 << gpu.max_linear_width().min(256).ilog2();
+        let kernel = gpu.kernel_with(
+            include_str!("../shaders/row_nll.wgsl"),
+            "main",
+            &[("width", width.into())],
+        )?;
+        gpu.dispatch(&kernel)
+            .bind(0, &x)
+            .bind(1, &ids)
+            .bind(2, weights.as_ref().unwrap_or(&x))
+            .bind(3, &out)
+            .bind(4, &total)
+            .bind(5, &bad)
+            .push_words(&params)
+            .workgroups([1, 1, 1])
+            .submit()?;
+        if !verified && bad.read()?[0] != 0 {
+            return Err(argument("target out of range"));
+        }
+        Ok((
+            StorageHandle::from_buffer(&out)?,
+            Some(StorageHandle::from_buffer(&total)?),
+        ))
+    }
+
     fn row_schedule(&self, cols: u32) -> Result<(u32, u32, [u32; 3])> {
         let gpu = self.device();
         let max = 1u32 << gpu.max_linear_width().min(256).ilog2();
@@ -2036,6 +2144,10 @@ impl TensorDesc {
 
     /// Fused last-axis softmax VJP for nonempty rows.
     pub fn softmax_vjp_f32(&self, grad: &Self) -> Result<StorageHandle> {
+        self.softmax_gradient_f32(grad, false)
+    }
+
+    pub fn softmax_gradient_f32(&self, grad: &Self, logarithmic: bool) -> Result<StorageHandle> {
         self.device().same(grad.device(), "softmax gradient")?;
         if self.shape != grad.shape || self.numel == 0 {
             return Err(argument("invalid softmax gradient shape"));
@@ -2045,17 +2157,21 @@ impl TensorDesc {
         let g = grad.packed_f32()?;
         let gpu = self.device();
         let out: Buffer<f32> = gpu.allocate(self.numel)?;
-        let (kernel, grid) = self.row_kernel(
-            cols,
-            r#"
+        let body = r#"
             @group(0) @binding(0) var<storage,read> y:array<f32>;
             @group(0) @binding(1) var<storage,read> g:array<f32>;
             @group(0) @binding(2) var<storage,read_write> out:array<f32>;
-            fn map_value(i:u32)->f32 { return g[i]*y[i]; }
+            fn map_value(i:u32)->f32 { return MAP; }
             fn finalize(lane:u32,row:u32,base:u32,total:f32)->f32 { return total; }
-            fn transform(i:u32,j:u32,total:f32)->f32 { return y[i]*(g[i]-total); }
-        "#,
-        )?;
+            fn transform(i:u32,j:u32,total:f32)->f32 { return VJP; }
+        "#;
+        let (map, vjp) = if logarithmic {
+            ("g[i]", "g[i]-exp(y[i])*total")
+        } else {
+            ("g[i]*y[i]", "y[i]*(g[i]-total)")
+        };
+        let (kernel, grid) =
+            self.row_kernel(cols, &body.replace("MAP", map).replace("VJP", vjp))?;
         gpu.dispatch(&kernel)
             .push_words(&[gpu_index(cols)?])
             .bind(0, &y)
@@ -2148,6 +2264,10 @@ impl TensorDesc {
 
     /// SDPA requests zero probabilities for rows entirely masked with negative infinity.
     pub fn softmax_rows_f32(&self, dim: i64, safe: bool) -> Result<Self> {
+        self.normalize_rows_f32(dim, safe, false)
+    }
+
+    pub fn normalize_rows_f32(&self, dim: i64, safe: bool, logarithmic: bool) -> Result<Self> {
         let rank = i64::try_from(self.shape.len().max(1)).map_err(|_| overflow())?;
         if dim != -1 && dim != rank - 1 {
             return Err(argument("softmax requires the last dimension"));
@@ -2166,6 +2286,7 @@ impl TensorDesc {
                     ("lanes", lanes.into()),
                     ("width", width.into()),
                     ("safe_rows", u32::from(safe).into()),
+                    ("logarithmic", u32::from(logarithmic).into()),
                 ],
             )?;
             gpu.dispatch(&kernel)

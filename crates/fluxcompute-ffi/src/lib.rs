@@ -850,3 +850,68 @@ pub unsafe extern "C" fn flux_scatter_rows_f32(
         Ok(())
     })
 }
+
+/// # Safety
+/// All views must be live and output slots writable. Null grad selects forward.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_nll_f32(
+    input: *const FluxView,
+    target: *const FluxView,
+    weight: *const FluxView,
+    grad: *const FluxView,
+    total: *const FluxView,
+    ignore: i64,
+    reduction: u32,
+    verified: u32,
+    out: *mut *mut StorageHandle,
+    sum: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let weight = if weight.is_null() {
+            None
+        } else {
+            Some(unsafe { descriptor(weight) }?)
+        };
+        let back = if grad.is_null() {
+            None
+        } else {
+            Some((unsafe { descriptor(grad) }?, unsafe { descriptor(total) }?))
+        };
+        let (y, s) = unsafe { descriptor(input) }?.row_nll_f32(
+            &unsafe { descriptor(target) }?,
+            weight.as_ref(),
+            ignore,
+            reduction,
+            verified != 0,
+            back.as_ref().map(|(g, t)| (g, t)),
+        )?;
+        if let Some(s) = s {
+            *unsafe { output(sum) }? = Box::into_raw(Box::new(s));
+        }
+        *out = Box::into_raw(Box::new(y));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Input and optional upstream gradient must be live. Out must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_log_softmax_f32(
+    input: *const FluxView,
+    grad: *const FluxView,
+    dim: i64,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let x = unsafe { descriptor(input) }?;
+        let y = if grad.is_null() {
+            x.normalize_rows_f32(dim, false, true)?.storage().clone()
+        } else {
+            x.softmax_gradient_f32(&unsafe { descriptor(grad) }?, true)?
+        };
+        *out = Box::into_raw(Box::new(y));
+        Ok(())
+    })
+}

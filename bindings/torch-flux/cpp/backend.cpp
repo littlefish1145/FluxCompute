@@ -593,6 +593,51 @@ at::Tensor flux_embedding_grad(const at::Tensor& g, const at::Tensor& index,
     return from_storage(result, {rows.expect_int(), g.size(-1)}, at::kFloat);
 }
 
+at::Tensor flux_log_softmax(const at::Tensor& x, int64_t dim, bool promote) {
+    TORCH_CHECK(!promote && x.scalar_type()==at::kFloat, "Expected FP32 log_softmax");
+    auto input = describe(x);
+    FluxStorage* result = nullptr;
+    check(flux_log_softmax_f32(&input, nullptr, dim, &result));
+    return from_storage(result, x.sizes(), at::kFloat);
+}
+
+at::Tensor flux_log_softmax_grad(const at::Tensor& grad, const at::Tensor& y, int64_t dim, at::ScalarType dtype) {
+    TORCH_CHECK(dtype==at::kFloat && grad.sizes()==y.sizes() &&
+                at::maybe_wrap_dim(dim,y.dim()) == std::max<int64_t>(0,y.dim()-1),
+                "Expected FP32 last-axis log_softmax gradient");
+    if (!y.numel()) return at::empty_like(y);
+    auto output = describe(y), g = describe(grad);
+    FluxStorage* result = nullptr;
+    check(flux_log_softmax_f32(&output, &g, dim, &result));
+    return from_storage(result, y.sizes(), at::kFloat);
+}
+
+std::tuple<at::Tensor,at::Tensor> flux_nll_forward(const at::Tensor& x, const at::Tensor& target,
+    const std::optional<at::Tensor>& weight, int64_t reduction, c10::SymInt ignore) {
+    TORCH_CHECK(x.dim()==2 && reduction>=0 && reduction<=2, "Expected [N,C] logits and valid reduction");
+    auto input = describe(x), labels = describe(target, true);
+    const bool weighted = weight && weight->defined();
+    const auto w = weighted ? describe(*weight) : FluxView{};
+    FluxStorage *result = nullptr, *total = nullptr;
+    check(flux_nll_f32(&input, &labels, weighted ? &w : nullptr, nullptr, nullptr, ignore.expect_int(),
+                       reduction, covered_indices(target, x.size(1)), &result, &total));
+    StorageOwner owner(total, flux_storage_free);
+    auto loss = from_storage(result, reduction==0 ? target.sizes() : at::IntArrayRef{}, at::kFloat);
+    return {loss, from_storage(owner.release(), {}, at::kFloat)};
+}
+
+at::Tensor flux_nll_backward(const at::Tensor& grad, const at::Tensor& x, const at::Tensor& target,
+    const std::optional<at::Tensor>& weight, int64_t reduction, c10::SymInt ignore, const at::Tensor& total) {
+    TORCH_CHECK(x.dim()==2 && reduction>=0 && reduction<=2, "Invalid NLL backward arguments");
+    auto input = describe(x), labels = describe(target, true), g = describe(grad), t = describe(total);
+    const bool weighted = weight && weight->defined();
+    const auto w = weighted ? describe(*weight) : FluxView{};
+    FluxStorage* result = nullptr;
+    check(flux_nll_f32(&input, &labels, weighted ? &w : nullptr, &g, &t, ignore.expect_int(),
+                       reduction, false, &result, nullptr));
+    return from_storage(result, x.sizes(), at::kFloat);
+}
+
 std::mutex rng_mutex;
 uint64_t rng_seed = 0;
 uint64_t rng_call = 0;
@@ -895,6 +940,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("threshold_backward", TORCH_FN(flux_threshold_backward));
     ops.impl("index_select", TORCH_FN(flux_index_select));
     ops.impl("embedding_dense_backward", TORCH_FN(flux_embedding_grad));
+    ops.impl("_log_softmax", TORCH_FN(flux_log_softmax));
+    ops.impl("_log_softmax_backward_data", TORCH_FN(flux_log_softmax_grad));
+    ops.impl("nll_loss_forward", TORCH_FN(flux_nll_forward));
+    ops.impl("nll_loss_backward", TORCH_FN(flux_nll_backward));
     ops.impl("gelu", TORCH_FN(gelu));
     ops.impl("native_layer_norm", TORCH_FN(flux_layer_norm));
     ops.impl("native_layer_norm_backward", TORCH_FN(flux_layer_norm_backward));
@@ -943,6 +992,8 @@ TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
     m.impl("linear", TORCH_FN(flux_amp_linear));
     KERNEL_PRIVATEUSEONE(scaled_dot_product_attention, fp32)
     KERNEL_PRIVATEUSEONE(add, Tensor, promote)
+    KERNEL_PRIVATEUSEONE(cross_entropy_loss, fp32)
+    KERNEL_PRIVATEUSEONE(log_softmax, int, fp32_set_opt_dtype)
     KERNEL_PRIVATEUSEONE(silu, fp32)
     KERNEL_PRIVATEUSEONE(relu, fp32)
     KERNEL_PRIVATEUSEONE(gelu, fp32)
