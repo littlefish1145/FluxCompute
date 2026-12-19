@@ -166,3 +166,5 @@ FP32 inclusive scan 在共享内存中加载本块及前一块，合并首轮局
 RTX 5060 Laptop 上执行 cargo bench --bench operators -- 15 5，预热 5 次，逐样本同步 15 次。对比[旧调度](benchmarks/scan-sort-before.txt)与[新调度](benchmarks/scan-sort-after.txt)。10,000,000 元素 FP32 前缀和端到端 P50 从 11317.2 降至 4262.5 微秒，主机调用 P50 从 4486.6 降至 59.7 微秒。1,048,576 个逆序 u32 排序从 43223.8 降至 1855.8 微秒，主机调用从 38912.9 降至 135.7 微秒。没有单独测量 GPU 时间或 CUB 对照。
 
 常规 Rust 工作区测试 26 项通过。tests/vulkan.rs 用 20 组长度对照 CPU 排序及同顺序的浮点扫描，包含空、重复键、最大值、抵消、非二次幂尾块，并断言扫描和二次幂排序只提交一次。
+#   A t o m C C  
+ 
