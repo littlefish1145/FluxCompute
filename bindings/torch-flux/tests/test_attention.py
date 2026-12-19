@@ -200,3 +200,28 @@ class Attention(unittest.TestCase):
 
             with self.subTest(m=m, n=n, d=d, causal=causal):
                 torch.testing.assert_close(run("flux"), run("cpu"), rtol=6e-5, atol=4e-5)
+
+    def test_compact_vjp(self):
+        for m, n, causal, scale in [(8, 128, True, 0.), (15, 131, False, -.125),
+                                    (139, 129, True, .125), (16, 513, False, .25)]:
+            data = [torch.randn(2, 2, length, 64) for length in (m, n, n)]
+            upstream = torch.randn(2, 2, 64, m)
+            def run(device):
+                q, k, v = [a.to(device).requires_grad_() for a in data]
+                g = upstream.to(device).transpose(-1, -2)
+                before = torch_flux.memory_stats()
+                if device == "flux":
+                    y = torch.nn.functional.scaled_dot_product_attention(
+                        q, k, v, is_causal=causal, scale=scale)
+                    after = torch_flux.memory_stats()
+                    self.assertEqual(after["allocated_bytes"] - before["allocated_bytes"],
+                                     y.nbytes + 2 * 2 * m * 8)
+                else:
+                    scores = (q @ k.transpose(-1, -2)) * scale
+                    if causal:
+                        scores = scores.masked_fill(torch.ones(m,n,dtype=torch.bool).triu(1), -torch.inf)
+                    y = scores.softmax(-1) @ v
+                grads = torch.autograd.grad(y, (q, k, v), g)
+                return [a.detach().cpu() for a in (y, *grads)]
+            with self.subTest(m=m, n=n, causal=causal, scale=scale):
+                torch.testing.assert_close(run("flux"), run("cpu"), atol=4e-5, rtol=6e-5)

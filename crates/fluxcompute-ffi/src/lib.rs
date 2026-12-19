@@ -752,3 +752,48 @@ pub extern "C" fn flux_attention_training_available() -> i32 {
         Ok(())
     })
 }
+
+/// # Safety
+/// Supply three forward views or six backward views, plus two or three distinct output slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_attention_compact(
+    views: *const FluxView,
+    scale: f32,
+    causal: u32,
+    backward: u32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let gpu = device()?;
+        let limits = &gpu.capabilities().limits;
+        if limits.max_storage_buffers_per_shader_stage < 8 || limits.max_bindings_per_bind_group < 8
+        {
+            unsafe {
+                *output(out)? = std::ptr::null_mut();
+            }
+            return Ok(());
+        }
+        if views.is_null() || out.is_null() {
+            return Err(invalid("missing attention arguments"));
+        }
+        let view = |i| unsafe { descriptor(views.add(i)) };
+        let q = view(0)?;
+        let results = if backward != 0 {
+            q.attention_vjp_f32(
+                [&view(1)?, &view(2)?, &view(3)?, &view(4)?, &view(5)?],
+                scale,
+                causal != 0,
+            )?
+            .to_vec()
+        } else {
+            let (y, s) = q.attention_compact_f32(&view(1)?, &view(2)?, scale, causal != 0)?;
+            vec![y, s]
+        };
+        for (i, result) in results.into_iter().enumerate() {
+            unsafe {
+                *out.add(i) = Box::into_raw(Box::new(result));
+            }
+        }
+        Ok(())
+    })
+}

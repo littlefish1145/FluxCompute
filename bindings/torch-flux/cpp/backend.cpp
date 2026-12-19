@@ -522,6 +522,27 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> short_attention(
     return {y, p};
 }
 
+std::vector<at::Tensor> compact_attention(at::TensorList inputs, double scale, bool causal) {
+    TORCH_CHECK(inputs.size() == 3 || inputs.size() == 6, "Expected three forward or six VJP tensors");
+    const bool backward = inputs.size() == 6;
+    FluxView views[6];
+    for (size_t i = 0; i < inputs.size(); ++i) views[i] = describe(inputs[i]);
+    FluxStorage* raw[3] = {};
+    check(flux_attention_compact(views, static_cast<float>(scale), causal, backward, raw));
+    if (!raw[0]) return {};
+    StorageOwner a(raw[0], flux_storage_free), b(raw[1], flux_storage_free), c(raw[2], flux_storage_free);
+    const auto& q = inputs[0];
+    std::vector<at::Tensor> result;
+    result.push_back(from_storage(a.release(), q.sizes(), at::kFloat));
+    if (backward) {
+        result.push_back(from_storage(b.release(), inputs[1].sizes(), at::kFloat));
+        result.push_back(from_storage(c.release(), inputs[2].sizes(), at::kFloat));
+    } else {
+        result.push_back(from_storage(b.release(), {q.size(0), q.size(1), q.size(2), 2}, at::kFloat));
+    }
+    return result;
+}
+
 std::mutex rng_mutex;
 uint64_t rng_seed = 0;
 uint64_t rng_call = 0;
@@ -838,6 +859,7 @@ TORCH_LIBRARY(flux_compute, ops) {
     ops.def("attention_training_available() -> bool", []() { return flux_attention_training_available() == 0; });
     ops.def("composite_sdpa(Tensor q, Tensor k, Tensor v, Tensor? mask, float dropout, bool causal, float? scale, bool gqa) -> Tensor",
             TORCH_FN(at::compositeimplicitautograd::scaled_dot_product_attention));
+    ops.def("compact_attention(Tensor[] inputs, float scale, bool causal) -> Tensor[]", TORCH_FN(compact_attention));
     ops.def("short_attention(Tensor q, Tensor k, Tensor v, float scale, bool causal, bool save) -> (Tensor, Tensor?)", TORCH_FN(short_attention));
     ops.def("set_rng(int seed, int counter) -> ()", TORCH_FN(set_rng));
     ops.def("get_rng() -> (int, int)", TORCH_FN(get_rng));

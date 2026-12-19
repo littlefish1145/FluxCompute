@@ -1,0 +1,6 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU warmup=10 samples=30
+device shape wall_p50_us wall_p95_us host_p50_us dispatches forward_live_delta_bytes
+cuda (1, 2, 128, 64) 319.1 375.5 299.5 None None
+cuda (1, 2, 256, 64) 337.4 384.7 260.7 None None
+cuda (1, 2, 512, 64) 427.8 478.0 215.5 None None
+cuda (1, 2, 1024, 64) 1320.2 1375.6 270.6 None None

@@ -1,0 +1,6 @@
+2.9.1+cu128 Vulkan warmup=10 samples=30
+device shape wall_p50_us wall_p95_us host_p50_us dispatches forward_live_delta_bytes
+flux (1, 2, 128, 64) 382.4 446.4 331.2 3 67584
+flux (1, 2, 256, 64) 451.5 508.2 288.9 3 135168
+flux (1, 2, 512, 64) 749.4 803.0 293.1 3 270336
+flux (1, 2, 1024, 64) 2271.6 2326.2 403.6 3 540672

@@ -1628,6 +1628,95 @@ impl TensorDesc {
         causal: bool,
         save: bool,
     ) -> Result<(StorageHandle, Option<StorageHandle>)> {
+        self.attention_impl(k, v, scale, causal, save, false)
+    }
+
+    /// D=64 forward with two normalization scalars per query.
+    pub fn attention_compact_f32(
+        &self,
+        k: &Self,
+        v: &Self,
+        scale: f32,
+        causal: bool,
+    ) -> Result<(StorageHandle, StorageHandle)> {
+        let (out, state) = self.attention_impl(k, v, scale, causal, true, true)?;
+        Ok((
+            out,
+            state.ok_or_else(|| argument("missing attention statistics"))?,
+        ))
+    }
+
+    /// dQ and dK/dV own disjoint tiles. Layout conversions stay on device.
+    pub fn attention_vjp_f32(
+        &self,
+        inputs: [&Self; 5],
+        scale: f32,
+        causal: bool,
+    ) -> Result<[StorageHandle; 3]> {
+        let [k, v, y, g, stats] = inputs;
+        let gpu = self.device();
+        let [b, h, m, 64] = self.shape[..] else {
+            return Err(argument("invalid query shape"));
+        };
+        let n = *k
+            .shape
+            .get(2)
+            .ok_or_else(|| argument("invalid key shape"))?;
+        if self.numel == 0
+            || n == 0
+            || k.shape != [b, h, n, 64]
+            || v.shape != k.shape
+            || y.shape != self.shape
+            || g.shape != self.shape
+            || stats.shape != [b, h, m, 2]
+        {
+            return Err(argument("invalid attention gradient inputs"));
+        }
+        gpu_index(self.numel)?;
+        gpu_index(k.numel)?;
+        let mut buffers = Vec::new();
+        for x in [self, k, v, y, g, stats] {
+            gpu.same(x.device(), "attention VJP")?;
+            buffers.push(x.packed_f32()?);
+        }
+        let dq = gpu.allocate::<f32>(self.numel)?;
+        let dk = gpu.allocate::<f32>(k.numel)?;
+        let dv = gpu.allocate::<f32>(k.numel)?;
+        for (pass, rows, dst) in [(1.0, m, &dq), (0.0, n, &dk)] {
+            let kernel = gpu.kernel_with(
+                include_str!("../shaders/attention_vjp.wgsl"),
+                "main",
+                &[("query_pass", pass)],
+            )?;
+            gpu.dispatch(&kernel)
+                .bind(0, &buffers[0])
+                .bind(1, &buffers[1])
+                .bind(2, &buffers[2])
+                .bind(3, &buffers[3])
+                .bind(4, &buffers[4])
+                .bind(5, &buffers[5])
+                .bind(6, dst)
+                .bind(7, &dv)
+                .push_words(&[gpu_index(m)?, gpu_index(n)?, causal as u32, scale.to_bits()])
+                .workgroups(gpu.grid(b * h * rows.div_ceil(8))?)
+                .submit()?;
+        }
+        Ok([
+            StorageHandle::from_buffer(&dq)?,
+            StorageHandle::from_buffer(&dk)?,
+            StorageHandle::from_buffer(&dv)?,
+        ])
+    }
+
+    fn attention_impl(
+        &self,
+        k: &Self,
+        v: &Self,
+        scale: f32,
+        causal: bool,
+        save: bool,
+        compact: bool,
+    ) -> Result<(StorageHandle, Option<StorageHandle>)> {
         let gpu = self.device();
         let [_, h, m, d] = self.shape[..] else {
             return Err(argument("expected rank four queries"));
@@ -1643,7 +1732,7 @@ impl TensorDesc {
         }
         let n = k.shape[2];
         let tiled = d == 64 && m >= 8 && n >= 128 && [self, k, v].iter().all(|x| x.strides[3] == 1);
-        if n > 8192 || (n > 2048 && !tiled) || d > 128 {
+        if (compact && !tiled) || n > 8192 || (n > 2048 && !tiled) || d > 128 {
             return Err(argument(
                 "attention dimensions exceed the shared row capacity",
             ));
@@ -1696,7 +1785,9 @@ impl TensorDesc {
             rows
         };
         let prob = if save {
-            let count = rows.checked_mul(n).ok_or_else(overflow)?;
+            let count = rows
+                .checked_mul(if compact { 2 } else { n })
+                .ok_or_else(overflow)?;
             gpu_index(count)?;
             source = source
                 .replace(
@@ -1709,7 +1800,12 @@ impl TensorDesc {
                 );
             // Each tile lane rereads only its own scores. Masked keys beyond
             // the final causal tile have no score and are written as zeros.
-            if tiled {
+            if compact {
+                source = source.replace(
+                    "// NORMALIZE",
+                    "if lane==0u {let idx=(bh*m+i)*2u; prob[idx]=peak; prob[idx+1u]=denom;}",
+                );
+            } else if tiled {
                 source = source
                     .replace(
                         "// SAVE_SCORE",
