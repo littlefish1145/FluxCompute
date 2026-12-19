@@ -2118,6 +2118,94 @@ impl TensorDesc {
         ))
     }
 
+    /// Byte-preserving concatenation. A balanced tree keeps binding count
+    /// fixed and avoids repeatedly copying an ever-growing prefix.
+    pub fn concatenate(inputs: &[Self], axis: usize) -> Result<Self> {
+        let first = inputs
+            .first()
+            .ok_or_else(|| argument("cat needs at least one tensor"))?;
+        let gpu = first.device();
+        if axis >= first.shape.len() {
+            return Err(argument("invalid concatenation axis"));
+        }
+        let mut shape = first.shape.clone();
+        shape[axis] = 0;
+        for input in inputs {
+            gpu.same(input.device(), "cat input")?;
+            if input.dtype != first.dtype
+                || input.shape.len() != shape.len()
+                || input
+                    .shape
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &n)| i != axis && n != shape[i])
+            {
+                return Err(argument(
+                    "cat requires matching types and non-concatenated dimensions",
+                ));
+            }
+            shape[axis] = shape[axis]
+                .checked_add(input.shape[axis])
+                .ok_or_else(overflow)?;
+        }
+        let count = element_count(&shape)?;
+        let bytes = count
+            .checked_mul(first.dtype.bytes())
+            .ok_or_else(overflow)?;
+        gpu_index(bytes)?;
+        let mut level = inputs
+            .iter()
+            .filter(|x| x.numel > 0)
+            .map(|x| x.packed())
+            .collect::<Result<Vec<_>>>()?;
+        if level.len() < 2 {
+            let storage = gpu.zeroed_storage(bytes)?;
+            if let Some(x) = level.first() {
+                x.copy_to_storage(&storage)?;
+            }
+            return Self::with_format(storage, shape, first.dtype, MemoryFormat::Contiguous);
+        }
+        let outer = element_count(&shape[..axis])?;
+        let kernel = gpu.linear_kernel(include_str!("../shaders/join_axis.wgsl"))?;
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            for pair in level.chunks(2) {
+                let [a, b] = pair else {
+                    next.push(pair[0].clone());
+                    continue;
+                };
+                let left = a.storage.len_bytes();
+                let right = b.storage.len_bytes();
+                let len = left + right;
+                let x = a.storage.0.reinterpret::<u32>(left.div_ceil(4))?;
+                let y = b.storage.0.reinterpret::<u32>(right.div_ceil(4))?;
+                let storage = StorageHandle(Arc::new(gpu.allocate(len)?));
+                let out = storage.0.reinterpret::<u32>(len.div_ceil(4))?;
+                gpu.dispatch(&kernel)
+                    .bind(0, &x)
+                    .bind(1, &y)
+                    .bind(2, &out)
+                    .push_words(&[
+                        gpu_index(left / outer)?,
+                        gpu_index(right / outer)?,
+                        gpu_index(len)?,
+                    ])
+                    .workgroups(gpu.linear_grid(len.div_ceil(4))?)
+                    .submit()?;
+                let mut dims = a.shape.clone();
+                dims[axis] += b.shape[axis];
+                next.push(Self::with_format(
+                    storage,
+                    dims,
+                    first.dtype,
+                    MemoryFormat::Contiguous,
+                )?);
+            }
+            level = next;
+        }
+        Ok(level.pop().unwrap())
+    }
+
     fn row_schedule(&self, cols: u32) -> Result<(u32, u32, [u32; 3])> {
         let gpu = self.device();
         let max = 1u32 << gpu.max_linear_width().min(256).ilog2();

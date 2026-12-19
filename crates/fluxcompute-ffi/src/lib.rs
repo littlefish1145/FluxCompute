@@ -915,3 +915,26 @@ pub unsafe extern "C" fn flux_log_softmax_f32(
         Ok(())
     })
 }
+
+/// # Safety
+/// Supply count live descriptors and one writable output slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_cat(
+    views: *const FluxView,
+    count: usize,
+    axis: usize,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        if views.is_null() {
+            return Err(invalid("missing cat arguments"));
+        }
+        let inputs = (0..count)
+            .map(|i| unsafe { descriptor(views.add(i)) })
+            .collect::<Result<Vec<_>>>()?;
+        let y = TensorDesc::concatenate(&inputs, axis)?;
+        *out = Box::into_raw(Box::new(y.storage().clone()));
+        Ok(())
+    })
+}

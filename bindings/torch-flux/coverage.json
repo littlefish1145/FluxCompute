@@ -9,6 +9,7 @@
     "f32": ["f32"]
   },
   "operators": [
+    {"schema":"aten::cat","mode":"native_gpu","dtype_set":"storage","layout":"matching dtypes or half to float promotion, nonnegative strides","backward":"FP32 first order","test":"test_cat","performance_case":null},
     {"schema":"aten::nll_loss_backward","mode":"native_gpu","dtype_set":"f32","layout":"[N,C], int64 labels, optional weights","backward":"higher order unverified","test":"test_cross_entropy","performance_case":null},
     {"schema":"aten::nll_loss_forward","mode":"native_gpu","dtype_set":"f32","layout":"[N,C], int64 labels, optional weights","backward":"tested first order","test":"test_nll","performance_case":null},
     {"schema":"aten::_log_softmax_backward_data","mode":"native_gpu","dtype_set":"f32","layout":"last axis","backward":"higher order unverified","test":"test_log_softmax","performance_case":null},

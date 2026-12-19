@@ -638,6 +638,35 @@ at::Tensor flux_nll_backward(const at::Tensor& grad, const at::Tensor& x, const 
     return from_storage(result, x.sizes(), at::kFloat);
 }
 
+at::Tensor cat_tensors(const at::ITensorListRef& tensors, int64_t dim) {
+    TORCH_CHECK(!tensors.empty(), "cat expects a non-empty list of tensors");
+    std::vector<at::Tensor> inputs;
+    auto dtype = tensors.front().scalar_type();
+    for (const auto& x : tensors) {
+        TORCH_CHECK(x.dim() > 0, "zero-dimensional tensor cannot be concatenated");
+        check_device(x.device());
+        dtype = at::promote_types(dtype, x.scalar_type());
+        if (x.dim()!=1 || x.numel()!=0) inputs.push_back(x);
+    }
+    if (inputs.empty()) inputs.push_back(tensors.front());
+    auto shape = inputs.front().sizes().vec();
+    const auto axis = at::maybe_wrap_dim(dim, inputs.front().dim());
+    std::vector<FluxView> views;
+    for (auto& x : inputs) {
+        if (x.scalar_type()!=dtype) {
+            TORCH_CHECK_NOT_IMPLEMENTED(x.scalar_type()==at::kHalf && dtype==at::kFloat,
+                                        "cat type promotion supports FP16 to FP32");
+            x = x.contiguous().to(dtype);
+        }
+        views.push_back(describe(x, true));
+    }
+    FluxStorage* result = nullptr;
+    check(flux_cat(views.data(), views.size(), axis, &result));
+    shape[axis] = 0;
+    for (const auto& x : inputs) shape[axis] += x.size(axis);
+    return from_storage(result, shape, dtype);
+}
+
 std::mutex rng_mutex;
 uint64_t rng_seed = 0;
 uint64_t rng_call = 0;
@@ -944,6 +973,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("_log_softmax_backward_data", TORCH_FN(flux_log_softmax_grad));
     ops.impl("nll_loss_forward", TORCH_FN(flux_nll_forward));
     ops.impl("nll_loss_backward", TORCH_FN(flux_nll_backward));
+    ops.impl("cat", TORCH_FN(cat_tensors));
     ops.impl("gelu", TORCH_FN(gelu));
     ops.impl("native_layer_norm", TORCH_FN(flux_layer_norm));
     ops.impl("native_layer_norm_backward", TORCH_FN(flux_layer_norm_backward));
