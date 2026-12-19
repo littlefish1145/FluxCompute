@@ -71,6 +71,8 @@ int32_t flux_log_softmax_f32(const FluxView*, const FluxView*, int64_t, FluxStor
 int32_t flux_nll_f32(const FluxView*, const FluxView*, const FluxView*, const FluxView*, const FluxView*,
                      int64_t, uint32_t, uint32_t, FluxStorage**, FluxStorage**);
 int32_t flux_cat(const FluxView *views, size_t count, size_t axis, FluxStorage **out);
+int32_t flux_compare(const FluxView*, const FluxView*, uint32_t, uint64_t, FluxStorage**);
+int32_t flux_where(const FluxView*, const FluxView*, const FluxView*, float, FluxStorage**);
 int32_t flux_gelu_f32(const FluxView *view, uint32_t approximate_tanh, FluxStorage **out);
 int32_t flux_binary_f32(uint32_t op, const FluxView *left, const FluxView *right, float alpha, FluxStorage **out);
 enum FluxUpdate { FLUX_SCALE, FLUX_SHIFT, FLUX_LERP, FLUX_ADDMUL, FLUX_ADDDIV };

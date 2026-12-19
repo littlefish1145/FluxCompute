@@ -2206,6 +2206,107 @@ impl TensorDesc {
         Ok(level.pop().unwrap())
     }
 
+    /// Compare matching typed operands or an encoded scalar with broadcast semantics.
+    pub fn compare_mask(
+        &self,
+        rhs: Option<&Self>,
+        predicate: u32,
+        scalar: u64,
+    ) -> Result<StorageHandle> {
+        let gpu = self.device();
+        let dtype = match self.dtype {
+            DType::F32 => 0,
+            DType::I32 => 1,
+            DType::I64 => 2,
+            DType::Bool => 3,
+            _ => return Err(argument("unsupported comparison dtype")),
+        };
+        if predicate > 8 || (predicate > 5 && self.dtype != DType::Bool) {
+            return Err(argument("invalid comparison"));
+        }
+        let shape = if let Some(b) = rhs {
+            gpu.same(b.device(), "comparison input")?;
+            if b.dtype != self.dtype {
+                return Err(argument("comparison requires matching dtypes"));
+            }
+            broadcast_shape(&self.shape, &b.shape)?
+        } else {
+            self.shape.clone()
+        };
+        let count = element_count(&shape)?;
+        gpu_index(count)?;
+        if count == 0 {
+            return gpu.zeroed_storage(0);
+        }
+        let packed = |x: &Self| -> Result<Buffer<u32>> {
+            let view = x.expand(shape.clone())?.packed()?;
+            let words = view.storage.len_bytes().div_ceil(4);
+            gpu_index(words)?;
+            view.storage.0.reinterpret(words)
+        };
+        let a = packed(self)?;
+        let b = rhs.map(packed).transpose()?;
+        let result = StorageHandle(Arc::new(gpu.allocate(count)?));
+        let out = result.0.reinterpret::<u32>(count.div_ceil(4))?;
+        gpu.dispatch(&gpu.linear_kernel(include_str!("../shaders/compare.wgsl"))?)
+            .bind(0, &a)
+            .bind(1, b.as_ref().unwrap_or(&a))
+            .bind(2, &out)
+            .push_words(&[
+                gpu_index(count)?,
+                dtype,
+                predicate,
+                rhs.is_none() as u32,
+                scalar as u32,
+                (scalar >> 32) as u32,
+            ])
+            .workgroups(gpu.linear_grid(count.div_ceil(4))?)
+            .submit()?;
+        Ok(result)
+    }
+
+    /// Select FP32 values by boolean mask. A scalar true branch implements masked_fill.
+    pub fn where_f32(&self, yes: Option<&Self>, no: &Self, scalar: f32) -> Result<StorageHandle> {
+        let gpu = self.device();
+        gpu.same(no.device(), "false branch")?;
+        if self.dtype != DType::Bool || no.dtype != DType::F32 {
+            return Err(argument("expected bool mask and FP32 values"));
+        }
+        let mut shape = broadcast_shape(&self.shape, &no.shape)?;
+        if let Some(y) = yes {
+            gpu.same(y.device(), "true branch")?;
+            if y.dtype != DType::F32 {
+                return Err(argument("expected FP32 true branch"));
+            }
+            shape = broadcast_shape(&shape, &y.shape)?;
+        }
+        let count = element_count(&shape)?;
+        gpu_index(count)?;
+        if count == 0 {
+            return gpu.zeroed_storage(0);
+        }
+        let mask = self
+            .expand(shape.clone())?
+            .packed()?
+            .storage
+            .0
+            .reinterpret::<u32>(count.div_ceil(4))?;
+        let a = yes
+            .map(|x| x.expand(shape.clone())?.packed_f32())
+            .transpose()?;
+        let b = no.expand(shape)?.packed_f32()?;
+        let out = gpu.allocate::<f32>(count)?;
+        gpu.dispatch(&gpu.linear_kernel(include_str!("../shaders/where.wgsl"))?)
+            .bind(0, &mask)
+            .bind(1, a.as_ref().unwrap_or(&b))
+            .bind(2, &b)
+            .bind(3, &out)
+            .push_words(&[yes.is_none() as u32, scalar.to_bits()])
+            .workgroups(gpu.linear_grid(count)?)
+            .submit()?;
+        StorageHandle::from_buffer(&out)
+    }
+
     fn row_schedule(&self, cols: u32) -> Result<(u32, u32, [u32; 3])> {
         let gpu = self.device();
         let max = 1u32 << gpu.max_linear_width().min(256).ilog2();

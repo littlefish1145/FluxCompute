@@ -938,3 +938,53 @@ pub unsafe extern "C" fn flux_cat(
         Ok(())
     })
 }
+
+/// # Safety
+/// Views must be live. Null rhs selects the scalar overload. Out must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_compare(
+    a: *const FluxView,
+    b: *const FluxView,
+    predicate: u32,
+    scalar: u64,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let b = if b.is_null() {
+            None
+        } else {
+            Some(unsafe { descriptor(b) }?)
+        };
+        let result = unsafe { descriptor(a) }?.compare_mask(b.as_ref(), predicate, scalar)?;
+        *out = Box::into_raw(Box::new(result));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Views must be live. Null yes selects the scalar overload. Out must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_where(
+    mask: *const FluxView,
+    yes: *const FluxView,
+    no: *const FluxView,
+    scalar: f32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let yes = if yes.is_null() {
+            None
+        } else {
+            Some(unsafe { descriptor(yes) }?)
+        };
+        let result = unsafe { descriptor(mask) }?.where_f32(
+            yes.as_ref(),
+            &unsafe { descriptor(no) }?,
+            scalar,
+        )?;
+        *out = Box::into_raw(Box::new(result));
+        Ok(())
+    })
+}

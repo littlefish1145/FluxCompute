@@ -667,6 +667,74 @@ at::Tensor cat_tensors(const at::ITensorListRef& tensors, int64_t dim) {
     return from_storage(result, shape, dtype);
 }
 
+template <uint32_t op>
+at::Tensor compare_scalar(const at::Tensor& x, const at::Scalar& other) {
+    uint64_t bits = 0;
+    if (x.scalar_type() == at::kFloat) {
+        float value = other.toFloat();
+        std::memcpy(&bits, &value, sizeof(value));
+    } else {
+        TORCH_CHECK_NOT_IMPLEMENTED(other.isIntegral(true), "Expected integer comparison scalar");
+        if (x.scalar_type() == at::kBool) {
+            TORCH_CHECK(other.toLong()==0 || other.toLong()==1, "Expected boolean scalar");
+        }
+        bits = x.scalar_type()==at::kInt ? other.toInt() : other.toLong();
+    }
+    auto a = describe(x, true);
+    FluxStorage* result = nullptr;
+    check(flux_compare(&a, nullptr, op, bits, &result));
+    return from_storage(result, x.sizes(), at::kBool);
+}
+
+template <uint32_t op>
+at::Tensor compare_tensor(const at::Tensor& x, const at::Tensor& other) {
+    if (other.device().is_cpu() && other.dim()==0) return compare_scalar<op>(x, other.item());
+    auto a = describe(x, true), b = describe(other, true);
+    auto shape = at::infer_size(x.sizes(), other.sizes());
+    FluxStorage* result = nullptr;
+    check(flux_compare(&a, &b, op, 0, &result));
+    return from_storage(result, shape, at::kBool);
+}
+
+at::Tensor flux_not(const at::Tensor& x) {
+    return compare_scalar<0>(x, 0);
+}
+
+at::Tensor invert_mask(const at::Tensor& x) {
+    TORCH_CHECK_NOT_IMPLEMENTED(x.scalar_type()==at::kBool, "bitwise_not requires a bool mask");
+    return flux_not(x);
+}
+
+template <uint32_t op>
+at::Tensor combine_masks(const at::Tensor& x, const at::Tensor& other) {
+    TORCH_CHECK_NOT_IMPLEMENTED(x.scalar_type()==at::kBool && other.scalar_type()==at::kBool,
+                                "Expected two bool masks");
+    return compare_tensor<op>(x, other);
+}
+
+at::Tensor where_tensor(const at::Tensor& mask, const at::Tensor& yes, const at::Tensor& no) {
+    auto m = describe(mask);
+    auto lhs = yes.device().is_cpu() && yes.dim()==0 ? yes.to(mask.device()) : yes;
+    auto rhs = no.device().is_cpu() && no.dim()==0 ? no.to(mask.device()) : no;
+    auto a = describe(lhs), b = describe(rhs);
+    auto shape = at::infer_size(mask.sizes(), at::infer_size(yes.sizes(), no.sizes()));
+    FluxStorage* result = nullptr;
+    check(flux_where(&m, &a, &b, 0.f, &result));
+    return from_storage(result, shape, at::kFloat);
+}
+
+at::Tensor masked_scalar(const at::Tensor& x, const at::Tensor& mask, const at::Scalar& value) {
+    auto m = describe(mask), a = describe(x);
+    auto shape = at::infer_size(mask.sizes(), x.sizes());
+    FluxStorage* result = nullptr;
+    check(flux_where(&m, nullptr, &a, value.toFloat(), &result));
+    return from_storage(result, shape, at::kFloat);
+}
+
+at::Tensor& masked_inplace(at::Tensor& x, const at::Tensor& mask, const at::Scalar& value) {
+    return flux_copy(x, masked_scalar(x, mask, value), false);
+}
+
 std::mutex rng_mutex;
 uint64_t rng_seed = 0;
 uint64_t rng_call = 0;
@@ -974,6 +1042,29 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("nll_loss_forward", TORCH_FN(flux_nll_forward));
     ops.impl("nll_loss_backward", TORCH_FN(flux_nll_backward));
     ops.impl("cat", TORCH_FN(cat_tensors));
+    ops.impl("eq.Scalar", TORCH_FN(compare_scalar<0>));
+    ops.impl("eq.Tensor", TORCH_FN(compare_tensor<0>));
+    ops.impl("ne.Scalar", TORCH_FN(compare_scalar<1>));
+    ops.impl("ne.Tensor", TORCH_FN(compare_tensor<1>));
+    ops.impl("lt.Scalar", TORCH_FN(compare_scalar<2>));
+    ops.impl("lt.Tensor", TORCH_FN(compare_tensor<2>));
+    ops.impl("le.Scalar", TORCH_FN(compare_scalar<3>));
+    ops.impl("le.Tensor", TORCH_FN(compare_tensor<3>));
+    ops.impl("gt.Scalar", TORCH_FN(compare_scalar<4>));
+    ops.impl("gt.Tensor", TORCH_FN(compare_tensor<4>));
+    ops.impl("ge.Scalar", TORCH_FN(compare_scalar<5>));
+    ops.impl("ge.Tensor", TORCH_FN(compare_tensor<5>));
+    ops.impl("where.self", TORCH_FN(where_tensor));
+    ops.impl("bitwise_and.Tensor", TORCH_FN(combine_masks<6>));
+    ops.impl("logical_and", TORCH_FN(combine_masks<6>));
+    ops.impl("bitwise_or.Tensor", TORCH_FN(combine_masks<7>));
+    ops.impl("logical_or", TORCH_FN(combine_masks<7>));
+    ops.impl("bitwise_xor.Tensor", TORCH_FN(combine_masks<8>));
+    ops.impl("logical_xor", TORCH_FN(combine_masks<8>));
+    ops.impl("bitwise_not", TORCH_FN(invert_mask));
+    ops.impl("logical_not", TORCH_FN(flux_not));
+    ops.impl("masked_fill.Scalar", TORCH_FN(masked_scalar));
+    ops.impl("masked_fill_.Scalar", TORCH_FN(masked_inplace));
     ops.impl("gelu", TORCH_FN(gelu));
     ops.impl("native_layer_norm", TORCH_FN(flux_layer_norm));
     ops.impl("native_layer_norm_backward", TORCH_FN(flux_layer_norm_backward));
