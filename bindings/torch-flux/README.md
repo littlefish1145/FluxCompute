@@ -215,3 +215,14 @@ tests/bench_activation.py 在 RTX 5060 Laptop 上使用设备常驻 FP32 数据�
 native_dropout 在一次连续 FP32 派发内生成随机数、写布尔掩码并缩放输入。native_dropout_backward 复用掩码。FP16 通过设备上 FP32 转换实现，非连续输入可能需要整理。test_dropout 逐位比较独立整数参考的 4099 个掩码位，覆盖三组概率、空输入、边界概率、转置、反向及状态恢复。双层 GELU Encoder 在 p=0.15 和 AMP 下可重放输出与全部一阶参数梯度，该测试未比较跨设备整网训练轨迹。验证层下 Torch 53 项及 Rust 27 项通过，大显存池用例跳过。
 
 tests/bench_dropout.py 使用同一份 FP32 输入，p=0.25。前向按各设备实际掩码核对 CPU 结果，反向使用同一份布尔掩码。设备常驻，预热 10 次，30 次逐次同步。RTX 5060 Laptop 上 2×9×32 的前向与反向各一次派发，墙钟中位数 80.8 和 75.1 微秒，CUDA Eager 为 19.4 和 20.8 微秒。仅主机调用已达 42.8 和 39.1 微秒，需继续分析提交和分配成本。完整统计见 benchmarks/torch-dropout.txt，不含独立 GPU 时间和主机传输。
+
+### 短序列融合 SDPA
+
+标准 torch.nn.functional.scaled_dot_product_attention 在 Flux 上根据输入选择融合前向。支持非空 FP32 [B,H,M,D] 查询及同批次、头数、深度的 [B,H,N,D] 键和值，N 和 D 均不超过 128。支持自定义缩放及左上因果掩码。显式 mask、非零 dropout、GQA、超限形状等转交 PyTorch 原有 composite 实现，仍受底层 Flux 算子限制。AMP 延续 FP32 注意力策略。
+
+shaders/attention.wgsl 每个工作组处理一行，工作组宽度按 N 和 D 的较大值向上取二次幂。形状、偏移、步幅、缩放和因果标志使用 84 字节推送常量。推理不分配全局注意力矩阵。训练要求五个存储绑定，额外保存 B×H×M×N 个 FP32 概率，反向复用矩阵乘和 softmax VJP，只支持一阶梯度。长序列分块、重算式反向和混合精度内核待实现。
+
+test_short_sdpa 对照输出和 Q/K/V 梯度，覆盖偏移、转置、不等长、因果掩码、单元素、128 上界及 129 回退。本机 PyTorch 2.9.1 CPU 默认 SDPA 在因果模式下 scale 为 -0.25 或 0 时出现 NaN，这两组使用 CPU 显式先缩放后掩码的矩阵乘与 softmax 参考。原有 additive mask、双层 AMP 训练和 dropout 回归继续运行。
+
+tests/bench_sdpa.py 在 RTX 5060 Laptop 上使用相同常驻 FP32 输入，关闭 CUDA matmul TF32，先对照 CPU，再预热 10 次、同步测量 30 次。benchmarks/sdpa-before.txt、sdpa-scalar.txt、sdpa-after.txt 分别记录原分解、融合标量循环和最终四元素展开。四组派发都从 6 降至 1。最终 Flux 同步中位数为 91.9、108.0、88.3、353.3 微秒，同轮 CUDA Eager 为 23.4、38.5、25.6、39.3 微秒。展开后最小组比标量循环慢 7.6 微秒，其他三组下降。短序列仍受主机调用影响，128 键的整段注意力主机调用仅占 50.1 微秒，需进一步测量 GPU 时间并评估多查询共享 K/V 分块。本轮没有单独测 GPU 时间、显存流量、编译或训练吞吐量。
+启用 Vulkan 验证层后 Torch 54 项、Rust 27 项通过，日志无 VUID，大显存池测试跳过。

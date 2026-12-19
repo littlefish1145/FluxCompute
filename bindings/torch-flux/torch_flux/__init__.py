@@ -86,3 +86,5 @@ def set_rng_state(state, device=None):
 
 
 manual_seed_all(torch.initial_seed())
+
+from . import attention as _attention

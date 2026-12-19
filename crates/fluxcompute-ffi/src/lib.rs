@@ -711,3 +711,44 @@ pub unsafe extern "C" fn flux_dropout_f32(
         Ok(())
     })
 }
+/// # Safety
+/// All views must be live. Output pointers must be writable and distinct.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_attention_f32(
+    q: *const FluxView,
+    k: *const FluxView,
+    v: *const FluxView,
+    scale: f32,
+    causal: u32,
+    out: *mut *mut StorageHandle,
+    prob: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let (y, p) = unsafe { descriptor(q) }?.attention_f32(
+            &unsafe { descriptor(k) }?,
+            &unsafe { descriptor(v) }?,
+            scale,
+            causal != 0,
+            !prob.is_null(),
+        )?;
+        if let Some(p) = p {
+            *unsafe { output(prob) }? = Box::into_raw(Box::new(p));
+        }
+        *out = Box::into_raw(Box::new(y));
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn flux_attention_training_available() -> i32 {
+    boundary(|| {
+        let gpu = device()?;
+        let limits = &gpu.capabilities().limits;
+        if limits.max_storage_buffers_per_shader_stage < 5 || limits.max_bindings_per_bind_group < 5
+        {
+            return Err(invalid("attention training requires five storage buffers"));
+        }
+        Ok(())
+    })
+}

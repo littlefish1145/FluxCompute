@@ -57,6 +57,9 @@ int32_t flux_mm_f32(const FluxView *left, const FluxView *right, FluxStorage **o
 int32_t flux_addmm_f32(const FluxView *bias, const FluxView *left, const FluxView *right,
                      float alpha, float beta, FluxStorage **out);
 int32_t flux_mm_profiled_f32(const FluxView *left, const FluxView *right, FluxStorage **out, int64_t *gpu_ns);
+int32_t flux_attention_training_available(void);
+int32_t flux_attention_f32(const FluxView *q, const FluxView *k, const FluxView *v, float scale,
+                           uint32_t causal, FluxStorage **out, FluxStorage **prob);
 int32_t flux_dropout_f32(const FluxView *input, const FluxView *saved, float scale, uint32_t threshold,
                          uint64_t seed, uint64_t call, FluxStorage **out, FluxStorage **mask);
 int32_t flux_gelu_f32(const FluxView *view, uint32_t approximate_tanh, FluxStorage **out);

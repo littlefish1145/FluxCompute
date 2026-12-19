@@ -150,3 +150,30 @@ class Attention(unittest.TestCase):
         g = torch.tensor([float("nan"), 2., 3., 4., 5.])
         op = torch.ops.aten.threshold_backward.default
         torch.testing.assert_close(op(g.to("flux"), x.to("flux"), 1.).cpu(), op(g, x, 1.))
+
+    def test_short_sdpa(self):
+        for m, n, d, causal, scale in [
+            (1, 1, 1, True, None), (3, 7, 5, True, -0.25), (11, 7, 9, True, 0.),
+            (1, 127, 64, False, None), (7, 128, 128, True, None),
+            (13, 129, 16, False, None), (5, 3, 129, False, None)
+        ]:
+            data = [torch.randn(2, s+1, 3, d) for s in (m, n, n)]
+            g = torch.randn(2, 3, m, d)
+
+            def run(dev):
+                q, k, v = [x.to(dev)[:, 1:].transpose(1, 2).requires_grad_() for x in data]
+                before = torch_flux.memory_stats()["dispatches"]
+                if dev == "cpu" and causal and scale is not None and scale <= 0:
+                    # CPU flash SDPA in 2.9.1 returns NaNs here. Apply the mask after scaling.
+                    scores = (q @ k.transpose(-1, -2)) * scale
+                    future = torch.ones(m, n, dtype=torch.bool).triu(1)
+                    y = scores.masked_fill(future, -torch.inf).softmax(-1) @ v
+                else:
+                    y = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale)
+                if dev == "flux" and max(n, d) <= 128:
+                    self.assertEqual(torch_flux.memory_stats()["dispatches"] - before, 1)
+                grads = torch.autograd.grad(y, (q, k, v), g.to(dev))
+                return [t.detach().cpu() for t in (y, *grads)]
+
+            with self.subTest(m=m, n=n, d=d):
+                torch.testing.assert_close(run("flux"), run("cpu"), rtol=4e-5, atol=3e-5)

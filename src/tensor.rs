@@ -1619,6 +1619,97 @@ impl TensorDesc {
         Ok((result, mask))
     }
 
+    /// Short FP32 attention on [batch,head,sequence,depth] views.
+    pub fn attention_f32(
+        &self,
+        k: &Self,
+        v: &Self,
+        scale: f32,
+        causal: bool,
+        save: bool,
+    ) -> Result<(StorageHandle, Option<StorageHandle>)> {
+        let gpu = self.device();
+        let [_, h, m, d] = self.shape[..] else {
+            return Err(argument("expected rank four queries"));
+        };
+        if k.shape.len() != 4
+            || v.shape != k.shape
+            || self.shape[..2] != k.shape[..2]
+            || k.shape[3] != d
+            || k.numel == 0
+            || self.numel == 0
+        {
+            return Err(argument("invalid attention shapes"));
+        }
+        let n = k.shape[2];
+        let width = gpu_index(n.max(d))?
+            .checked_next_power_of_two()
+            .ok_or_else(overflow)?;
+        if width > 128 || width > gpu.max_linear_width() {
+            return Err(argument("unsupported attention row width"));
+        }
+        let rows = self.numel / d;
+        let mut params = vec![
+            gpu_index(h)?,
+            gpu_index(m)?,
+            gpu_index(n)?,
+            gpu_index(d)?,
+            causal as u32,
+            scale.to_bits(),
+        ];
+        let mut inputs = Vec::new();
+        for x in [self, k, v] {
+            gpu.same(x.device(), "attention input")?;
+            if x.dtype != DType::F32 {
+                return Err(argument("attention requires FP32"));
+            }
+            gpu_index(x.byte_span.end / 4)?;
+            params.push(gpu_index(x.storage_offset)?);
+            for &s in &x.strides {
+                params.push(gpu_index(s)?);
+            }
+            inputs.push(x.storage.0.reinterpret::<f32>(x.storage.len_bytes() / 4)?);
+        }
+        gpu_index(self.numel)?;
+        let out = gpu.allocate::<f32>(self.numel)?;
+        let mut source = include_str!("../shaders/attention.wgsl").to_owned();
+        let prob = if save {
+            let count = rows.checked_mul(n).ok_or_else(overflow)?;
+            gpu_index(count)?;
+            source = source
+                .replace(
+                    "// SAVE_BINDING",
+                    "@group(0) @binding(4) var<storage,read_write> prob:array<f32>;",
+                )
+                .replace(
+                    "// SAVE_PROB",
+                    "if lane<n {prob[row*n+lane]=weights[lane];}",
+                );
+            Some(gpu.allocate::<f32>(count)?)
+        } else {
+            None
+        };
+        let kernel = gpu.kernel_with(&source, "main", &[("width", width.into())])?;
+        let cmd = gpu
+            .dispatch(&kernel)
+            .bind(0, &inputs[0])
+            .bind(1, &inputs[1])
+            .bind(2, &inputs[2])
+            .bind(3, &out);
+        let cmd = if let Some(ref p) = prob {
+            cmd.bind(4, p)
+        } else {
+            cmd
+        };
+        cmd.push_words(&params)
+            .workgroups(gpu.grid(rows)?)
+            .submit()?;
+        Ok((
+            StorageHandle::from_buffer(&out)?,
+            prob.as_ref().map(StorageHandle::from_buffer).transpose()?,
+        ))
+    }
+
     fn row_schedule(&self, cols: u32) -> Result<(u32, u32, [u32; 3])> {
         let gpu = self.device();
         let max = 1u32 << gpu.max_linear_width().min(256).ilog2();

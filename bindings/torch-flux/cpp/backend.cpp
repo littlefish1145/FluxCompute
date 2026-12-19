@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <ATen/ATen.h>
+#include <ATen/ops/scaled_dot_product_attention_compositeimplicitautograd_dispatch.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/InferSize.h>
@@ -507,6 +508,20 @@ at::Tensor addmm(const at::Tensor& self, const at::Tensor& left, const at::Tenso
     return from_storage(result, {left.size(0), right.size(1)}, left.scalar_type());
 }
 
+std::tuple<at::Tensor, std::optional<at::Tensor>> short_attention(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, double scale, bool causal, bool save) {
+    auto a = describe(q), b = describe(k), c = describe(v);
+    FluxStorage *out = nullptr, *prob = nullptr;
+    check(flux_attention_f32(&a, &b, &c, static_cast<float>(scale), causal, &out, save ? &prob : nullptr));
+    StorageOwner owner(prob, flux_storage_free);
+    auto y = from_storage(out, q.sizes(), at::kFloat);
+    std::optional<at::Tensor> p;
+    if (save) {
+        p = from_storage(owner.release(), {q.size(0), q.size(1), q.size(2), k.size(2)}, at::kFloat);
+    }
+    return {y, p};
+}
+
 std::mutex rng_mutex;
 uint64_t rng_seed = 0;
 uint64_t rng_call = 0;
@@ -820,6 +835,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
 }
 
 TORCH_LIBRARY(flux_compute, ops) {
+    ops.def("attention_training_available() -> bool", []() { return flux_attention_training_available() == 0; });
+    ops.def("composite_sdpa(Tensor q, Tensor k, Tensor v, Tensor? mask, float dropout, bool causal, float? scale, bool gqa) -> Tensor",
+            TORCH_FN(at::compositeimplicitautograd::scaled_dot_product_attention));
+    ops.def("short_attention(Tensor q, Tensor k, Tensor v, float scale, bool causal, bool save) -> (Tensor, Tensor?)", TORCH_FN(short_attention));
     ops.def("set_rng(int seed, int counter) -> ()", TORCH_FN(set_rng));
     ops.def("get_rng() -> (int, int)", TORCH_FN(get_rng));
     ops.def("is_available() -> bool", TORCH_FN(available));

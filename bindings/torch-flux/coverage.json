@@ -9,6 +9,7 @@
     "f32": ["f32"]
   },
   "operators": [
+    {"schema":"aten::scaled_dot_product_attention","mode":"native_gpu","dtype_set":"f32","layout":"fused rank 4 matching batch/head/depth, keys and depth <=128, no explicit mask or dropout, causal optional","backward":"tested first order","test":"test_short_sdpa","performance_case":"bench_sdpa"},
     {"schema":"aten::native_dropout","mode":"native_gpu","dtype_set":"floating","layout":"strided input, contiguous bool mask","backward":"tested first order","test":"test_mask","performance_case":"bench_dropout"},
     {"schema":"aten::native_dropout_backward","mode":"native_gpu","dtype_set":"floating","layout":"matching boolean mask","backward":"unverified","test":"test_gradients","performance_case":"bench_dropout"},
     {"schema":"aten::cumsum","mode":"native_gpu","dtype_set":"f32","layout":"single axis, nonnegative strides","backward":"tested first order","test":"test_scan_gradient","performance_case":"bench_scan"},
