@@ -797,3 +797,56 @@ pub unsafe extern "C" fn flux_attention_compact(
         Ok(())
     })
 }
+
+/// # Safety
+/// Both views must be live and out must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_index_select_f32(
+    input: *const FluxView,
+    index: *const FluxView,
+    axis: usize,
+    verified: u32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let result = unsafe { descriptor(input) }?.index_select_f32(
+            axis,
+            &unsafe { descriptor(index) }?,
+            verified != 0,
+        )?;
+        *out = Box::into_raw(Box::new(result));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Both views must be live and out must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn flux_scatter_rows_f32(
+    input: *const FluxView,
+    index: *const FluxView,
+    rows: usize,
+    padding: i64,
+    by_freq: u32,
+    verified: u32,
+    out: *mut *mut StorageHandle,
+) -> i32 {
+    boundary(|| {
+        let out = unsafe { output(out) }?;
+        let skip = if padding == -1 {
+            None
+        } else {
+            Some(usize::try_from(padding).map_err(|_| invalid("invalid padding row"))?)
+        };
+        let result = unsafe { descriptor(input) }?.scatter_rows_f32(
+            &unsafe { descriptor(index) }?,
+            rows,
+            skip,
+            by_freq != 0,
+            verified != 0,
+        )?;
+        *out = Box::into_raw(Box::new(result));
+        Ok(())
+    })
+}

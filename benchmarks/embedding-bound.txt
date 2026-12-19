@@ -1,0 +1,14 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU warmup=10 samples=30
+device op shape wall_p50_us wall_p95_us host_p50_us dispatches
+flux gather_32 (128, 64) 83.3 105.3 36.9 1
+flux grad_128 (32, 64) 97.6 138.8 58.4 2
+cuda gather_32 (128, 64) 21.6 44.4 16.1 None
+cuda grad_128 (32, 64) 43.0 70.4 35.2 None
+flux gather_512 (8192, 128) 60.6 91.8 22.3 1
+flux grad_8192 (512, 128) 285.4 334.5 49.8 2
+cuda gather_512 (8192, 128) 17.4 26.3 11.4 None
+cuda grad_8192 (512, 128) 42.2 54.4 15.7 None
+flux gather_2049 (32768, 256) 87.1 108.9 36.3 1
+flux grad_32768 (2049, 256) 875.7 907.1 75.9 2
+cuda gather_2049 (32768, 256) 20.8 28.2 10.6 None
+cuda grad_32768 (2049, 256) 179.0 196.4 16.5 None

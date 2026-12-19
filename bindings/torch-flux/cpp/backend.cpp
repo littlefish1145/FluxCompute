@@ -14,6 +14,7 @@
 #include <torch/library.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -53,6 +54,9 @@ struct Allocation {
     StorageOwner storage;
     void* address = nullptr;
     bool registered = false;
+    // High word is the element size. Low word is one plus the largest index.
+    // Only full CPU uploads establish this bound. All aliases share it.
+    std::atomic<uint64_t> index_bound{0};
 
     explicit Allocation(StorageOwner storage) : storage(std::move(storage)) {}
 
@@ -101,10 +105,17 @@ public:
 
 Allocator allocator;
 
-FluxStorage* storage_handle(const at::Tensor& tensor) {
+Allocation* allocation_of(const at::Tensor& tensor) {
     check_device(tensor.device());
     auto* context = tensor.storage().data_ptr().cast_context<Allocation>(delete_allocation);
     TORCH_CHECK(context, "FluxCompute tensor uses an unknown allocator");
+    return context;
+}
+
+FluxStorage* storage_handle(const at::Tensor& tensor, bool preserve_bound = false) {
+    auto* context = allocation_of(tensor);
+    // Conservatively invalidate on every ordinary FFI exposure, even reads.
+    if (!preserve_bound) context->index_bound.store(0);
     return context->storage.get();
 }
 
@@ -122,8 +133,8 @@ uint32_t dtype_code(at::ScalarType dtype) {
     }
 }
 
-FluxView describe(const at::Tensor& tensor) {
-    return {storage_handle(tensor), tensor.sizes().data(), tensor.strides().data(),
+FluxView describe(const at::Tensor& tensor, bool preserve_bound = false) {
+    return {storage_handle(tensor, preserve_bound), tensor.sizes().data(), tensor.strides().data(),
             static_cast<size_t>(tensor.dim()), tensor.storage_offset(), dtype_code(tensor.scalar_type())};
 }
 
@@ -230,7 +241,7 @@ at::Tensor flux_empty_strided(c10::SymIntArrayRef sizes, c10::SymIntArrayRef str
 
 at::Tensor alias(const at::Tensor& self, at::IntArrayRef sizes, at::IntArrayRef strides, int64_t offset) {
     TORCH_CHECK(sizes.size() == strides.size(), "FluxCompute view rank mismatch");
-    const FluxView view{storage_handle(self), sizes.data(), strides.data(), sizes.size(),
+    const FluxView view{storage_handle(self, true), sizes.data(), strides.data(), sizes.size(),
                         offset, dtype_code(self.scalar_type())};
     check(flux_view_check(&view));
     auto result = at::detail::make_tensor<c10::TensorImpl>(
@@ -262,6 +273,22 @@ bool full_storage(const at::Tensor& tensor) {
            tensor.nbytes() == tensor.storage().nbytes();
 }
 
+template <typename T>
+uint64_t uploaded_bound(const at::Tensor& host) {
+    const auto* data = host.const_data_ptr<T>();
+    uint64_t maximum = 0;
+    for (int64_t i = 0; i < host.numel(); ++i) {
+        if (data[i] < 0 || static_cast<uint64_t>(data[i]) >= UINT32_MAX) return 0;
+        maximum = std::max(maximum, static_cast<uint64_t>(data[i]));
+    }
+    return (uint64_t(sizeof(T)) << 32) | (maximum + 1);
+}
+
+bool covered_indices(const at::Tensor& indices, int64_t rows) {
+    const auto bound = allocation_of(indices)->index_bound.load();
+    return (bound >> 32) == indices.element_size() && (bound & UINT32_MAX) <= rows;
+}
+
 at::Tensor& flux_copy(at::Tensor& dst, const at::Tensor& src, bool /*non_blocking*/) {
     TORCH_CHECK(dst.sizes() == src.sizes(), "FluxCompute copy requires matching shapes");
     if (dst.device().type() == device_type && src.device().type() == device_type &&
@@ -291,6 +318,10 @@ at::Tensor& flux_copy(at::Tensor& dst, const at::Tensor& src, bool /*non_blockin
         if (src.device().is_cpu()) {
             auto host = src.contiguous();
             check(flux_storage_write(storage, static_cast<const uint8_t*>(host.const_data_ptr()), host.nbytes()));
+            if (host.scalar_type() == at::kLong || host.scalar_type() == at::kInt) {
+                allocation_of(dst)->index_bound.store(host.scalar_type() == at::kLong
+                    ? uploaded_bound<int64_t>(host) : uploaded_bound<int32_t>(host));
+            }
         } else {
             auto source = describe(src);
             check(flux_view_copy(&source, storage));
@@ -541,6 +572,25 @@ std::vector<at::Tensor> compact_attention(at::TensorList inputs, double scale, b
         result.push_back(from_storage(b.release(), {q.size(0), q.size(1), q.size(2), 2}, at::kFloat));
     }
     return result;
+}
+
+at::Tensor flux_index_select(const at::Tensor& x, int64_t dim, const at::Tensor& index) {
+    auto axis = at::maybe_wrap_dim(dim, x.dim());
+    auto input = describe(x), indices = describe(index, true);
+    FluxStorage* result = nullptr;
+    auto shape = x.sizes().vec();
+    if (!shape.empty()) shape[axis] = index.numel();
+    check(flux_index_select_f32(&input, &indices, axis, covered_indices(index, x.dim() ? x.size(axis) : 1), &result));
+    return from_storage(result, shape, at::kFloat);
+}
+
+at::Tensor flux_embedding_grad(const at::Tensor& g, const at::Tensor& index,
+                               c10::SymInt rows, c10::SymInt padding, bool by_freq) {
+    auto grad = describe(g), indices = describe(index, true);
+    TORCH_CHECK(rows.expect_int() >= 0 && g.dim() > 0, "Invalid embedding gradient shape");
+    FluxStorage* result = nullptr;
+    check(flux_scatter_rows_f32(&grad, &indices, rows.expect_int(), padding.expect_int(), by_freq, covered_indices(index, rows.expect_int()), &result));
+    return from_storage(result, {rows.expect_int(), g.size(-1)}, at::kFloat);
 }
 
 std::mutex rng_mutex;
@@ -843,6 +893,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, ops) {
     ops.impl("native_dropout_backward", TORCH_FN(flux_dropout_backward));
     ops.impl("gelu_backward", TORCH_FN(flux_gelu_backward));
     ops.impl("threshold_backward", TORCH_FN(flux_threshold_backward));
+    ops.impl("index_select", TORCH_FN(flux_index_select));
+    ops.impl("embedding_dense_backward", TORCH_FN(flux_embedding_grad));
     ops.impl("gelu", TORCH_FN(gelu));
     ops.impl("native_layer_norm", TORCH_FN(flux_layer_norm));
     ops.impl("native_layer_norm_backward", TORCH_FN(flux_layer_norm_backward));

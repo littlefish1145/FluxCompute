@@ -1853,6 +1853,163 @@ impl TensorDesc {
         ))
     }
 
+    fn index_words(&self) -> Result<(Buffer<u32>, u32)> {
+        let words = match self.dtype {
+            DType::I32 => 1,
+            DType::I64 => 2,
+            _ => return Err(argument("indices must be int32 or int64")),
+        };
+        let size = self.numel.checked_mul(words).ok_or_else(overflow)?;
+        gpu_index(size)?;
+        Ok((self.packed()?.storage.0.reinterpret(size)?, words as u32))
+    }
+
+    /// Gather a scalar or vector of indices along a single axis.
+    /// Set verified only for indices already proven in range. Otherwise read back an error flag.
+    pub fn index_select_f32(
+        &self,
+        axis: usize,
+        index: &Self,
+        verified: bool,
+    ) -> Result<StorageHandle> {
+        let gpu = self.device();
+        gpu.same(index.device(), "gather indices")?;
+        if self.dtype != DType::F32
+            || index.shape.len() > 1
+            || axis >= self.shape.len().max(1)
+            || (self.shape.is_empty() && index.numel != 1)
+        {
+            return Err(argument("invalid index_select shape or dtype"));
+        }
+        let (ids, words) = index.index_words()?;
+        let extent = self.shape.get(axis).copied().unwrap_or(1);
+        let mut shape = self.shape.clone();
+        if !shape.is_empty() {
+            shape[axis] = index.numel;
+        }
+        let count = element_count(&shape)?;
+        gpu_index(count)?;
+        gpu_index(self.numel)?;
+        if extent == 0 && index.numel != 0 {
+            return Err(argument("index out of range"));
+        }
+        if count == 0 {
+            return gpu.zeroed_storage(0);
+        }
+        let inner = element_count(self.shape.get(axis + 1..).unwrap_or_default())?;
+        let src = self.packed_f32()?;
+        let out = gpu.allocate::<f32>(count)?;
+        let error = if verified {
+            gpu.allocate::<u32>(1)?
+        } else {
+            gpu.alloc::<u32>(1)?
+        };
+        let kernel = gpu.linear_kernel(include_str!("../shaders/gather_axis.wgsl"))?;
+        gpu.dispatch(&kernel)
+            .bind(0, &src)
+            .bind(1, &ids)
+            .bind(2, &out)
+            .bind(3, &error)
+            .push_words(&[
+                gpu_index(inner)?,
+                gpu_index(extent)?,
+                gpu_index(index.numel)?,
+                words,
+            ])
+            .workgroups(gpu.linear_grid(count)?)
+            .submit()?;
+        if !verified && error.read()?[0] != 0 {
+            return Err(argument("index out of range"));
+        }
+        StorageHandle::from_buffer(&out)
+    }
+
+    /// Deterministic row scatter-add, optionally skipping a row and scaling by frequency.
+    /// As with index_select_f32, verified skips the synchronous bounds report.
+    pub fn scatter_rows_f32(
+        &self,
+        index: &Self,
+        rows: usize,
+        padding: Option<usize>,
+        by_freq: bool,
+        verified: bool,
+    ) -> Result<StorageHandle> {
+        let gpu = self.device();
+        gpu.same(index.device(), "scatter indices")?;
+        if self.dtype != DType::F32
+            || self.shape.len() != index.shape.len() + 1
+            || !self.shape.starts_with(&index.shape)
+            || padding.is_some_and(|r| r >= rows)
+        {
+            return Err(argument("invalid row scatter shape, padding or dtype"));
+        }
+        let cols = *self.shape.last().unwrap();
+        let count = rows.checked_mul(cols).ok_or_else(overflow)?;
+        gpu_index(count)?;
+        gpu_index(self.numel)?;
+        let (ids, words) = index.index_words()?;
+        if rows == 0 && index.numel != 0 {
+            return Err(argument("index out of range"));
+        }
+        if index.numel == 0 || cols == 0 {
+            return gpu.zeroed_storage(count.checked_mul(4).ok_or_else(overflow)?);
+        }
+        // Each chunk owns a separate table of one-based list heads. Build in
+        // reverse order so reduction traverses positions in their original order.
+        let sparse = rows >= 1024 && index.numel < rows / 2;
+        let chunk_size = if sparse && rows <= 65536 && index.numel <= 8192 {
+            128
+        } else {
+            1024
+        };
+        let chunks = index.numel.div_ceil(chunk_size);
+        let heads = rows.checked_mul(chunks).ok_or_else(overflow)?;
+        let size = heads.checked_add(index.numel).ok_or_else(overflow)?;
+        gpu_index(size)?;
+        let links = gpu.alloc::<u32>(size)?;
+        let error = if verified {
+            gpu.allocate::<u32>(1)?
+        } else {
+            gpu.alloc::<u32>(1)?
+        };
+        let params = [
+            gpu_index(rows)?,
+            gpu_index(cols)?,
+            gpu_index(index.numel)?,
+            words,
+            gpu_index(chunks)?,
+            gpu_index(padding.unwrap_or(rows))?,
+            by_freq as u32,
+            chunk_size as u32,
+            sparse as u32,
+        ];
+        gpu.dispatch(&gpu.linear_kernel(include_str!("../shaders/row_lists.wgsl"))?)
+            .bind(0, &ids)
+            .bind(1, &links)
+            .bind(2, &error)
+            .push_words(&params)
+            .workgroups(gpu.linear_grid(chunks)?)
+            .submit()?;
+        let grad = self.packed_f32()?;
+        let out = if sparse {
+            gpu.alloc::<f32>(count)?
+        } else {
+            gpu.allocate::<f32>(count)?
+        };
+        gpu.dispatch(&gpu.linear_kernel(include_str!("../shaders/scatter_rows.wgsl"))?)
+            .bind(0, &grad)
+            .bind(1, &links)
+            .bind(2, &out)
+            .bind(3, &ids)
+            .push_words(&params)
+            .workgroups(gpu.linear_grid(if sparse { self.numel } else { count })?)
+            .submit()?;
+        if !verified && error.read()?[0] != 0 {
+            return Err(argument("index out of range"));
+        }
+        StorageHandle::from_buffer(&out)
+    }
+
     fn row_schedule(&self, cols: u32) -> Result<(u32, u32, [u32; 3])> {
         let gpu = self.device();
         let max = 1u32 << gpu.max_linear_width().min(256).ilog2();

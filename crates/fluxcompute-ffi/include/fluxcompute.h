@@ -64,6 +64,9 @@ int32_t flux_attention_f32(const FluxView *q, const FluxView *k, const FluxView 
                            uint32_t causal, FluxStorage **out, FluxStorage **prob);
 int32_t flux_dropout_f32(const FluxView *input, const FluxView *saved, float scale, uint32_t threshold,
                          uint64_t seed, uint64_t call, FluxStorage **out, FluxStorage **mask);
+int32_t flux_index_select_f32(const FluxView *input, const FluxView *index, size_t axis, uint32_t verified, FluxStorage **out);
+int32_t flux_scatter_rows_f32(const FluxView *input, const FluxView *index, size_t rows, int64_t padding,
+                              uint32_t by_freq, uint32_t verified, FluxStorage **out);
 int32_t flux_gelu_f32(const FluxView *view, uint32_t approximate_tanh, FluxStorage **out);
 int32_t flux_binary_f32(uint32_t op, const FluxView *left, const FluxView *right, float alpha, FluxStorage **out);
 enum FluxUpdate { FLUX_SCALE, FLUX_SHIFT, FLUX_LERP, FLUX_ADDMUL, FLUX_ADDDIV };
