@@ -1,0 +1,16 @@
+2.9.1+cu128 NVIDIA GeForce RTX 5060 Laptop GPU warmup=10 samples=30
+device op shape wall_p50_us wall_p95_us host_p50_us dispatches
+flux sdpa_keys_129 (1, 8, 1, 64) 492.2 646.7 431.2 6
+cuda sdpa_keys_129 (1, 8, 1, 64) 45.1 47.8 9.9 None
+flux sdpa_keys_512 (1, 8, 1, 64) 550.9 600.1 266.5 6
+cuda sdpa_keys_512 (1, 8, 1, 64) 104.7 144.6 14.9 None
+flux sdpa_keys_2048 (1, 8, 1, 64) 885.9 966.7 330.9 6
+cuda sdpa_keys_2048 (1, 8, 1, 64) 359.4 416.5 17.4 None
+flux sdpa_keys_128 (1, 8, 128, 64) 352.9 395.5 54.6 1
+cuda sdpa_keys_128 (1, 8, 128, 64) 41.2 43.1 11.8 None
+flux sdpa_keys_257 (1, 4, 129, 64) 558.0 628.1 292.0 6
+cuda sdpa_keys_257 (1, 4, 129, 64) 70.0 71.9 11.2 None
+flux sdpa_keys_256 (1, 4, 256, 64) 525.5 601.9 282.4 6
+cuda sdpa_keys_256 (1, 4, 256, 64) 62.2 104.2 12.1 None
+flux sdpa_keys_512 (1, 2, 512, 64) 539.7 611.3 284.7 6
+cuda sdpa_keys_512 (1, 2, 512, 64) 107.3 131.1 13.2 None

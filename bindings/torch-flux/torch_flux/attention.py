@@ -1,4 +1,4 @@
-"""Short-sequence SDPA dispatch and first-order VJP."""
+"""Fused SDPA dispatch and first-order VJP."""
 import math
 import torch
 
@@ -28,7 +28,14 @@ def _sdpa(query, key, value, attn_mask=None, dropout_p=0., is_causal=False,
             and q.dtype == k.dtype == v.dtype == torch.float32
             and q.shape[:2] == k.shape[:2] and k.shape == v.shape
             and q.numel() and k.numel() and q.size(-1) == k.size(-1)
-            and max(k.size(-2), k.size(-1)) <= 128):
+            and k.size(-2) <= 8192 and k.size(-1) <= 128):
+        tiled = (q.size(-1) == 64 and q.size(-2) >= 8 and k.size(-2) >= 128
+                 and all(t.stride(-1) == 1 for t in (q, k, v)))
+        # Long, dense prefill regresses with a single workgroup per row.
+        if not tiled and (k.size(-2) > 2048 or
+                          (not is_causal and k.size(-2) > 128 and q.size(-2) >= 128)):
+            return torch.ops.flux_compute.composite_sdpa(
+                q, k, v, attn_mask, dropout_p, is_causal, scale, enable_gqa)
         factor = 1 / math.sqrt(q.size(-1)) if scale is None else scale
         if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
             if torch.ops.flux_compute.attention_training_available():

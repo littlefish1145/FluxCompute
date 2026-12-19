@@ -1619,7 +1619,7 @@ impl TensorDesc {
         Ok((result, mask))
     }
 
-    /// Short FP32 attention on [batch,head,sequence,depth] views.
+    /// FP32 attention on [batch,head,sequence,depth] views.
     pub fn attention_f32(
         &self,
         k: &Self,
@@ -1642,7 +1642,13 @@ impl TensorDesc {
             return Err(argument("invalid attention shapes"));
         }
         let n = k.shape[2];
-        let width = gpu_index(n.max(d))?
+        let tiled = d == 64 && m >= 8 && n >= 128 && [self, k, v].iter().all(|x| x.strides[3] == 1);
+        if n > 8192 || (n > 2048 && !tiled) || d > 128 {
+            return Err(argument(
+                "attention dimensions exceed the shared row capacity",
+            ));
+        }
+        let width = gpu_index(n.min(128).max(d))?
             .checked_next_power_of_two()
             .ok_or_else(overflow)?;
         if width > 128 || width > gpu.max_linear_width() {
@@ -1672,7 +1678,23 @@ impl TensorDesc {
         }
         gpu_index(self.numel)?;
         let out = gpu.allocate::<f32>(self.numel)?;
-        let mut source = include_str!("../shaders/attention.wgsl").to_owned();
+        let mut source = String::from(include_str!("../shaders/attention.wgsl"));
+        let groups = if tiled {
+            source.push_str(include_str!("../shaders/attention_tile.wgsl"));
+            rows / m * m.div_ceil(8)
+        } else {
+            let (capacity, body) = if n <= 128 {
+                ("128", include_str!("../shaders/attention_short.wgsl"))
+            } else {
+                ("2048", include_str!("../shaders/attention_long.wgsl"))
+            };
+            source.push_str(
+                &include_str!("../shaders/attention_row.wgsl")
+                    .replace("ROW_CAPACITY", capacity)
+                    .replace("// ROW_BODY", body),
+            );
+            rows
+        };
         let prob = if save {
             let count = rows.checked_mul(n).ok_or_else(overflow)?;
             gpu_index(count)?;
@@ -1683,13 +1705,38 @@ impl TensorDesc {
                 )
                 .replace(
                     "// SAVE_PROB",
-                    "if lane<n {prob[row*n+lane]=weights[lane];}",
+                    "for(var t=lane;t<n;t+=width) {prob[row*n+t]=weights[t];}",
                 );
+            // Each tile lane rereads only its own scores. Masked keys beyond
+            // the final causal tile have no score and are written as zeros.
+            if tiled {
+                source = source
+                    .replace(
+                        "// SAVE_SCORE",
+                        r#"
+                    if first+r<m && start+lane<n {
+                        prob[(bh*m+i)*n+start+lane]=score;
+                    }
+                "#,
+                    )
+                    .replace(
+                        "// NORMALIZE",
+                        r#"
+                    for(var t=lane;t<n;t+=16u) {
+                        let idx=(bh*m+i)*n+t;
+                        var value=0.0;
+                        if t<limit {value=exp(prob[idx]-peak)/denom;}
+                        prob[idx]=value;
+                    }
+                "#,
+                    );
+            }
             Some(gpu.allocate::<f32>(count)?)
         } else {
             None
         };
-        let kernel = gpu.kernel_with(&source, "main", &[("width", width.into())])?;
+        let constants = [("width", width.into())];
+        let kernel = gpu.kernel_with(&source, "main", if tiled { &[] } else { &constants })?;
         let cmd = gpu
             .dispatch(&kernel)
             .bind(0, &inputs[0])
@@ -1702,7 +1749,7 @@ impl TensorDesc {
             cmd
         };
         cmd.push_words(&params)
-            .workgroups(gpu.grid(rows)?)
+            .workgroups(gpu.grid(groups)?)
             .submit()?;
         Ok((
             StorageHandle::from_buffer(&out)?,

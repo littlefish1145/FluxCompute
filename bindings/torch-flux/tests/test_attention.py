@@ -177,3 +177,26 @@ class Attention(unittest.TestCase):
 
             with self.subTest(m=m, n=n, d=d):
                 torch.testing.assert_close(run("flux"), run("cpu"), rtol=4e-5, atol=3e-5)
+
+    def test_long_sdpa(self):
+        for m, n, d, causal in [(1, 2048, 64, False), (5, 257, 33, True),
+                               (9, 129, 64, False), (33, 257, 64, True),
+                               (17, 513, 64, False), (8, 8192, 64, False)]:
+            inputs = [torch.randn(1, s+1, 2, d) for s in (m, n, n)]
+            g = torch.randn(1, 2, m, d)
+
+            def run(dev):
+                q, k, v = [x.to(dev)[:, 1:].transpose(1, 2).requires_grad_() for x in inputs]
+                before = torch_flux.memory_stats()
+                with torch.no_grad():
+                    out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal)
+                if dev == "flux":
+                    after = torch_flux.memory_stats()
+                    self.assertEqual(after["dispatches"] - before["dispatches"], 1)
+                    self.assertEqual(after["allocated_bytes"] - before["allocated_bytes"], out.nbytes)
+                y = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal)
+                grads = torch.autograd.grad(y, (q, k, v), g.to(dev))
+                return [t.detach().cpu() for t in (out, y, *grads)]
+
+            with self.subTest(m=m, n=n, d=d, causal=causal):
+                torch.testing.assert_close(run("flux"), run("cpu"), rtol=6e-5, atol=4e-5)
